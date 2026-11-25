@@ -100,7 +100,7 @@ __device__ __forceinline__ void pv_gemm_stage(
             pv_pack_p_fragment<Element>(probabilities, packed, stage, fragment);
             asm volatile("s_waitcnt lgkmcnt(%0)" :: "n"(6 - fragment * 2) : "memory");
             __builtin_amdgcn_sched_barrier(0);
-            pv_mmac_fragment<Element, float>(packed, v_reg[reg], output, tile, fragment, -1);
+            pv_mmac_fragment<Element, float>(packed, v_reg[reg], output, tile, fragment);
         }
     }
     #pragma unroll
@@ -109,7 +109,7 @@ __device__ __forceinline__ void pv_gemm_stage(
         pv_pack_p_fragment<Element>(probabilities, packed, stage, fragment);
         asm volatile("s_waitcnt lgkmcnt(%0)" :: "n"(2 - fragment * 2) : "memory");
         __builtin_amdgcn_sched_barrier(0);
-        pv_mmac_fragment<Element, float>(packed, v_reg[1], output, 3, fragment, -1);
+        pv_mmac_fragment<Element, float>(packed, v_reg[1], output, 3, fragment);
     }
     asm volatile("s_setprio 0");
 }
@@ -142,8 +142,8 @@ __device__ __forceinline__ void stream_load_k(vec4_uint gK, Element* lds, int st
     #pragma unroll
     for (int reduction = 0; reduction < 4; ++reduction) {
         const int lds_tile = stage * 4 + reduction;
-        if (stage == 0) qk_load_k_tile<0, true, Element>(gK, lds, lds_tile, reduction, wave, stride);
-        else qk_load_k_tile<1, true, Element>(gK, lds, lds_tile, reduction, wave, stride);
+        if (stage == 0) qk_load_k_tile<0, Element>(gK, lds, lds_tile, reduction, wave, stride);
+        else qk_load_k_tile<1, Element>(gK, lds, lds_tile, reduction, wave, stride);
     }
     __builtin_amdgcn_sched_barrier(0);
 }
@@ -154,40 +154,43 @@ __device__ __forceinline__ void stream_load_v(vec4_uint gV, Element* lds, int st
     __builtin_amdgcn_sched_barrier(0);
 }
 
-template<int Groups, typename Element>
+template<int Groups, bool PruneQK = false, typename Element>
 __device__ __forceinline__ void stream_qk(
         const BsaFwdParams& params, const uint32_t (&ids)[Groups], int64_t k_base, int64_t v_base,
-        Element* k_lds, Element* v_lds, const vec4_Element<Element> q_reg[4][2],
-        vec4_Accum<float> scores[Groups * 2][4], int wave, int k_stride, int v_stride) {
+        Element* lds, const vec4_Element<Element> q_reg[4][2],
+        vec4_Accum<float> scores[Groups * 2][4], int wave, int k_stride, int v_stride, int active_groups) {
     const int lane = threadIdx.x & 63;
     __syncthreads();
     #pragma unroll
     for (int group = 0; group < Groups; ++group) {
-        auto gK = getNextKV936<true, Groups, Element>(params, ids, group, k_base);
         #pragma unroll
         for (int tile = 0; tile < 2; ++tile) {
             #pragma unroll
             for (int fragment = 0; fragment < 4; fragment += 2)
                 inline_vgpr4_init_zero(scores[group * 2 + tile][fragment]);
         }
-        constexpr int TokenStages = 64 / 32;
-        #pragma unroll
-        for (int stage = 0; stage < TokenStages - 1; ++stage) {
-            stream_load_k<Element>(gK, k_lds, stage ^ 1, wave, k_stride);
-            qk_gemm_stage<kKStageRequests>(k_lds, stage, lane, q_reg, scores + group * 2);
-            __syncthreads();
+        if constexpr (PruneQK) {
+            // Inactive slots become -inf in the original BN256 mask below.
+            // Their QK products are unused. Keep softmax and every PV update
+            // in the original order, including the zero-probability slots.
+            if (group >= active_groups) continue;
         }
-        if (group + 1 < Groups) {
+        auto gK = getNextKV936<true, Groups, Element>(params, ids, group, k_base);
+        // K0 is already prefetched. Load K1 while consuming K0.
+        stream_load_k<Element>(gK, lds, 1, wave, k_stride);
+        qk_gemm_stage<kKStageRequests>(lds, 0, lane, q_reg, scores + group * 2);
+        __syncthreads();
+        if (group + 1 < Groups && (!PruneQK || group + 1 < active_groups)) {
             auto next = getNextKV936<true, Groups, Element>(params, ids, group + 1, k_base);
-            stream_load_k<Element>(next, k_lds, 0, wave, k_stride);
-            qk_gemm_stage<kKStageRequests>(k_lds, 1, lane, q_reg, scores + group * 2);
+            stream_load_k<Element>(next, lds, 0, wave, k_stride);
+            qk_gemm_stage<kKStageRequests>(lds, 1, lane, q_reg, scores + group * 2);
             __syncthreads();
         } else {
-            qk_gemm_stage<0>(k_lds, 1, lane, q_reg, scores + group * 2);
+            qk_gemm_stage<0>(lds, 1, lane, q_reg, scores + group * 2);
         }
     }
     auto gV = getNextKV936<false, Groups, Element>(params, ids, 0, v_base);
-    stream_load_v<Element>(gV, v_lds, 0, wave, v_stride);
+    stream_load_v<Element>(gV, lds, 0, wave, v_stride);
 }
 
 template<int Groups, typename Element>
@@ -201,13 +204,10 @@ __device__ __forceinline__ void stream_pv(
     #pragma unroll
     for (int group = 0; group < Groups; ++group) {
         auto gV = getNextKV936<false, Groups, Element>(params, ids, group, v_base);
-        constexpr int TokenStages = 64 / 32;
-        #pragma unroll
-        for (int stage = 0; stage < TokenStages - 1; ++stage) {
-            stream_load_v<Element>(gV, v_lds, stage ^ 1, wave, stride);
-            pv_gemm_stage<kVStageRequests>(v_lds, stage, lane, probabilities + group * 2, output);
-            __syncthreads();
-        }
+        // V0 is already prefetched. Load V1 while consuming V0.
+        stream_load_v<Element>(gV, v_lds, 1, wave, stride);
+        pv_gemm_stage<kVStageRequests>(v_lds, 0, lane, probabilities + group * 2, output);
+        __syncthreads();
         if (group + 1 < Groups) {
             auto next = getNextKV936<false, Groups, Element>(params, ids, group + 1, v_base);
             stream_load_v<Element>(next, v_lds, 0, wave, stride);
@@ -215,7 +215,7 @@ __device__ __forceinline__ void stream_pv(
             __syncthreads();
         } else if (prefetch_next_k) {
             auto next_k = getNextKV936(reinterpret_cast<const Element*>(params.k_ptr),
-                params.k_stride[1], k_base, __builtin_amdgcn_readfirstlane(pending_index[0]));
+                params.k_stride[1], k_base, __builtin_amdgcn_readfirstlane(pending_index[0]), params.num_k_blocks, params.seqlen_k);
             stream_load_k<Element>(next_k, v_lds, 0, wave, static_cast<int>(params.k_stride[1]));
             pv_gemm_stage<kKStageRequests>(v_lds, 1, lane, probabilities + group * 2, output);
         } else {
@@ -232,8 +232,6 @@ __device__ void compute_bsa_bn256(const BsaFwdParams& params, int64_t batch, int
     using Element = __hip_bfloat16;
     using index_t = int64_t;
     extern __shared__ Element smem[];
-    Element* v_lds = smem;
-    Element* k_lds = smem;
     const int valid_q = min(int64_t(64), params.seqlen_q - q_block * 64);
     index_t q_stride, k_stride, v_stride, o_stride;
     index_t q_offset, k_offset, v_offset, o_offset;
@@ -276,12 +274,18 @@ __device__ void compute_bsa_bn256(const BsaFwdParams& params, int64_t batch, int
     uint32_t selected_ids[Groups];
     load_kv_indices(params, row, 0, count, selected_ids);
     auto first_k = getNextKV936<true, Groups, Element>(params, selected_ids, 0, k_offset);
-    stream_load_k<Element>(first_k, k_lds, 0, wave_id, k_stride);
+    stream_load_k<Element>(first_k, smem, 0, wave_id, k_stride);
 
     using Slot = std::conditional_t<HasVariableBlockNums, uint32_t, index_t>;
     for (Slot start = 0; start < count; start += Groups) {
         vec4_Accum<float> scores[BN / 32][4];
-        stream_qk<Groups>(params, selected_ids, k_offset, v_offset, k_lds, v_lds, q_reg, scores, wave_id, k_stride, v_stride);
+        if (start + Groups > count) {
+            stream_qk<Groups, true>(params, selected_ids, k_offset, v_offset,
+                smem, q_reg, scores, wave_id, k_stride, v_stride, int(count - start));
+        } else {
+            stream_qk<Groups, false>(params, selected_ids, k_offset, v_offset,
+                smem, q_reg, scores, wave_id, k_stride, v_stride, Groups);
+        }
 
         uint32_t pending_index[Groups];
         if (start + Groups < count) prefetch_kv_indices(params, row, start + Groups, count, pending_index);
@@ -304,12 +308,12 @@ __device__ void compute_bsa_bn256(const BsaFwdParams& params, int64_t batch, int
         convert_pk_type<16, BN, Element, float>(probabilities, scores);
 
         if (start + Groups < count) wait_kv_indices(pending_index);
-        stream_pv<Groups>(params, selected_ids, v_offset, v_lds, probabilities, acc_o,
+        stream_pv<Groups>(params, selected_ids, v_offset, smem, probabilities, acc_o,
                           wave_id, v_stride, start + Groups < count, pending_index, k_offset);
 
         if (start + Groups < count) {
-            asm volatile("" : "+v"(pending_index[0]), "+v"(pending_index[1]),
-                         "+v"(pending_index[2]), "+v"(pending_index[3]) : : "memory");
+            asm volatile("" : "+s"(pending_index[0]), "+s"(pending_index[1]),
+                         "+s"(pending_index[2]), "+s"(pending_index[3]) : : "memory");
             #pragma unroll
             for (int b = 0; b < Groups; ++b) selected_ids[b] = __builtin_amdgcn_readfirstlane(pending_index[b]);
         }

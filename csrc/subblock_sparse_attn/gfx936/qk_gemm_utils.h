@@ -11,10 +11,10 @@ namespace aiter::subblock_sparse::gfx936 {
 
 inline constexpr int kQkLoadRequests = 32 * 32 / (4 * 32) / BsaFwdGfx936Traits<>::kNWarps;
 
-template<int ColumnTile, bool IsEven, typename Element>
+template<int ColumnTile, typename Element>
 __forceinline__ __device__ void qk_load_k_tile(
         vec4_uint gK, Element* k_lds, int lds_tile, int reduction_tile,
-        int wave_id, int k_stride, int token_limit = -1) {
+        int wave_id, int k_stride) {
     static_assert(ColumnTile >= 0 && ColumnTile < 2, "QK has two K column tiles");
     const int lane = threadIdx.x & 63;
     const int lane_row = ((lane >> 4) & 1) * 2 + (lane >> 5);
@@ -22,17 +22,14 @@ __forceinline__ __device__ void qk_load_k_tile(
     for (int load = 0, wave_load = wave_id; load < kQkLoadRequests; ++load, wave_load += BsaFwdGfx936Traits<>::kNWarps) {
         const int row_group = wave_load & 7;
         const int lds_offset = stage_offset + (row_group >> 3) * kQkLdsTileWords + (row_group & 7) * 64;
-        int row = row_group * 4 + lane_row + ColumnTile * 32;
-        if constexpr (!IsEven) {
-            row = min(row, token_limit - 1);
-        }
+        const int row = row_group * 4 + lane_row + ColumnTile * 32;
         const int scalar_offset = reduction_tile * 32 / 2;
         const int vector_offset = row * k_stride / 2 + (lane & 15);
         qk_buffer_load_dword_lds<Element, 2>(k_lds, gK, lds_offset, scalar_offset, vector_offset);
     }
 }
 
-template<int kHeadDim, int kBlockM, int kBlockK, int WARP_M, typename Element, bool Is_even_MN, typename InputElement=Element>
+template<int kHeadDim, int kBlockM, int kBlockK, int WARP_M, typename Element, bool Is_even_MN>
 __forceinline__ __device__ void prefetch_q_to_vgpr(
         vec4_uint gQ,
         Element* q_lds,
@@ -54,7 +51,6 @@ __forceinline__ __device__ void prefetch_q_to_vgpr(
     {
         int k_loop = 0;
         int q_block_buffer_load_global_offset = k_loop * kBlockK;
-        const int q_lds_load_num = kBlockM * kBlockK / (4 * 32);
         int q_lds_stage_offset = stage_id * (kBlockM / 32) * (kBlockK / 32) * kQkLdsTileWords;
 
         for (int load = 0, warp_loop = WARP_ID; load < Q_LOAD_REQUESTS; warp_loop += WARP_NUM, ++load) {

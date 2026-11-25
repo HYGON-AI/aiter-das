@@ -23,7 +23,7 @@ __forceinline__ __device__ void pv_mmac_fragment(
         const vec4_Element<Element> p_vgprs[1],
         const union_vec2_f16x2<Element> v_reg[1][4],
         vec4_Accum<ElementAccum> pv_reg[4][2],
-        int output_tile, int fragment, int next_pending_reads) {
+        int output_tile, int fragment) {
 
     vec4_Element<Element> v_vgprs[2];
     #pragma unroll
@@ -42,14 +42,6 @@ __forceinline__ __device__ void pv_mmac_fragment(
         pv_reg[output_tile][accumulator_id].f32 = mmac<Element, ElementAccum>(
             p_vgprs[0], v_vgprs[min_tile_n],
             pv_reg[output_tile][accumulator_id].f32);
-
-        if (min_tile_n == 0) {
-            if (next_pending_reads >= 0) {
-                asm volatile("s_waitcnt lgkmcnt(%0)" :: "n"(next_pending_reads),
-                             "v"(pv_reg[output_tile][accumulator_id].f32) : "memory");
-                __builtin_amdgcn_sched_barrier(0);
-            }
-        }
     }
     asm volatile("" : : "v"(pv_reg[output_tile][0].f32), "v"(pv_reg[output_tile][1].f32));
 }
