@@ -100,195 +100,36 @@ __forceinline__ __device__ void fwd_epilogue_store_lse(
     }
 }
 
-template<int kHeadDimV, int kBlockM, int kBlockK, int WARP_M, bool Is_even_MN, bool Is_Interleaved, bool TcpSwizzle, typename Element, typename ElementAccum>
-__forceinline__ __device__ void fwd_epilogue_store_output(
-        Element *o_ptr,
-        vec4_Accum<ElementAccum> acc_o[(kHeadDimV / kBlockK) * ((WARP_M + 31) / 32) * (kBlockK / 32)][2],
-        int m_block,
-        int warp_id,
-        int lane_id,
-        int seqlen_o_stride,
-        int seqlen_q_limit) {
-
-    static_assert(WARP_M == 16, "gfx936 output accumulators use WAVE_M16");
-    int pv_lane_seq_idx      = lane_id & 15;
-    int pv_lane_head_dim_idx = lane_id >> 4;
-
-    #if defined(__gfx938__) || defined(__gfx946__)
-        constexpr bool Is_Interleaved_ = Is_Interleaved and kHeadDimV == 128;
-    #else
-        constexpr bool Is_Interleaved_ = Is_Interleaved;
-    #endif
-
-    if constexpr (kHeadDimV >= 128 || (not Is_even_MN && kHeadDimV < 128)) {
-    #if defined(__gfx938__) || defined(__gfx946__)
+// Matrix-load V changes which output columns each accumulator component owns.
+// Repack only the final output in existing LDS, following the peer epilogue.
+template<typename Element>
+__device__ __forceinline__ void fwd_epilogue_store_output_gfx936(
+        Element* out, vec4_Accum<float> acc[4][2],
+        int wave, int lane, int stride, int valid, Element* lds) {
+    const int row = lane & 15;
+    const int head_pair = lane >> 4;
+    #pragma unroll
+    for (int tile = 0; tile < 4; ++tile) {
+        Element* scratch = lds + wave * 1024 + (tile & 1) * 512;
+        union_vec4_f16x2<Element> bits;
         #pragma unroll
-        for(int k_loop = 0; k_loop < (kHeadDimV / kBlockK); ++k_loop) {
-            #pragma unroll
-            for(int warp_m_idx = 0; warp_m_idx < ((WARP_M + 31) / 32); ++warp_m_idx) {
-                #pragma unroll
-                for(int k_tile_idx = 0; k_tile_idx < (kBlockK / 32); ++k_tile_idx) {
-                    #pragma unroll 2
-                    for(int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
-                        int tile32x32_id = k_loop * ((WARP_M + 31) / 32) * (kBlockK / 32) + warp_m_idx * (kBlockK / 32) + k_tile_idx;
-                        int s_offset = k_loop * kBlockK;
-                        int seqlen_q_offset = (warp_id * WARP_M + warp_m_idx * 32 + pv_lane_seq_idx * (WARP_M / 16) + min_tile_m);
-                        int v_offset = seqlen_q_offset * seqlen_o_stride + pv_lane_head_dim_idx * 8;
-                        union_vec4_f16x2<Element> v_data;
-                        #pragma unroll
-                        for(int vec_index = 0; vec_index < 4; ++vec_index) {
-                            constexpr bool is_bf16 = std::is_same<Element, bhalf_t>::value;
-                            v_data.f16x2[vec_index][0] = DownCast<ElementAccum, Element, is_bf16>(acc_o[tile32x32_id][0].f32[vec_index]);
-                            v_data.f16x2[vec_index][1] = DownCast<ElementAccum, Element, is_bf16>(acc_o[tile32x32_id][1].f32[vec_index]);
-                        }
-                        auto lds = (__attribute__((address_space(3))) float*)(0);
-                        int lds_write_offset = (warp_id * 512 + pv_lane_seq_idx * 16 + pv_lane_head_dim_idx * 4 + pv_lane_seq_idx * 4) * 4;
-                        __builtin_amdgcn_sched_barrier(0);
-                        inlineasm_ds_write_b128(lds_write_offset, v_data.f32);
-                        aiter::subblock_sparse::gfx936::wait_lds_data_arrived<false>(0);
-                        #pragma unroll
-                        for(int vec_index = 0; vec_index < 2; ++vec_index) {
-                            int lds_load_offset = (warp_id * 512 + pv_lane_seq_idx * 16 + vec_index * 8 + pv_lane_head_dim_idx + pv_lane_seq_idx * 4) * 4;
-                            inline_ds_read2_b32_no_wait_bytes(lds_load_offset, v_data.u64[vec_index], 4);
-                        }
-                        aiter::subblock_sparse::gfx936::wait_lds_data_arrived<false>(0);
-                        if(m_block * kBlockM + seqlen_q_offset < seqlen_q_limit) {
-                            *(vec4_fp32*)(o_ptr + v_offset + s_offset + k_tile_idx * 32) = v_data.f32;
-                        }
-                    }
-                }
-            }
+        for (int i = 0; i < 4; ++i) {
+            bits.f16x2[i] = DownCastPairNoPack<float, Element>(acc[tile][0].f32[i], acc[tile][1].f32[i]);
         }
-        return;
-    #endif
-    }
-
-    if constexpr (Is_Interleaved_) {
-    #if defined(__gfx938__) || defined(__gfx946__)
-        #pragma unroll
-        for (int k_loop = 0; k_loop < (kHeadDimV / kBlockK); ++k_loop) {
-            #pragma unroll
-            for (int warp_m_idx = 0; warp_m_idx < ((WARP_M + 31) / 32); ++warp_m_idx) {
-                #pragma unroll
-                for (int k_tile_idx = 0; k_tile_idx < (kBlockK / 32); ++k_tile_idx) {
-                    #pragma unroll 2
-                    for (int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
-                        #pragma unroll 2
-                        for (int min_tile_n = 0; min_tile_n < 2; ++min_tile_n) {
-                            const int pv_tile_id = k_loop * ((WARP_M + 31) / 32) * (kBlockK / 32) + warp_m_idx * (kBlockK / 32) + k_tile_idx;
-                            const int mmac_id    = min_tile_n;
-                            int seqlen_q_offset  = warp_id * WARP_M + warp_m_idx * 32 + min_tile_m * 16 + pv_lane_seq_idx;
-                            int s_offset = k_tile_idx * 32 + min_tile_n * 16;
-                            int v_offset = seqlen_q_offset * seqlen_o_stride + k_loop * kBlockK + pv_lane_head_dim_idx * 4;
-                            union_vec2_f16x2<Element> v_data;
-                            #pragma unroll
-                            for (int vec_index = 0; vec_index < 2; ++vec_index) {
-                                v_data.f16x2[vec_index] = DownCastPair<ElementAccum, Element>(acc_o[pv_tile_id][mmac_id].f32x2[vec_index]);
-                            }
-                            if constexpr (not Is_even_MN) {
-                                if (m_block * kBlockM + seqlen_q_offset < seqlen_q_limit) {
-                                    *(union_vec2_f16x2<Element>*)(o_ptr + v_offset + s_offset) = v_data;
-                                }
-                            } else {
-                                *(union_vec2_f16x2<Element>*)(o_ptr + v_offset + s_offset) = v_data;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    #else
-        #pragma unroll
-        for(int k_loop = 0; k_loop < (kHeadDimV / kBlockK); ++k_loop) {
-            #pragma unroll
-            for(int warp_m_idx = 0; warp_m_idx < ((WARP_M + 31) / 32); ++warp_m_idx) {
-                #pragma unroll
-                for(int k_tile_idx = 0; k_tile_idx < (kBlockK / 32); ++k_tile_idx) {
-                    #pragma unroll 2
-                    for(int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
-                        int tile32x32_id = k_loop * ((WARP_M + 31) / 32) * (kBlockK / 32) + warp_m_idx * (kBlockK / 32) + k_tile_idx;
-                        int s_offset = k_loop * kBlockK;
-                        int seqlen_q_offset = (warp_id * WARP_M + warp_m_idx * 32 + pv_lane_seq_idx * (WARP_M / 16) + min_tile_m);
-                        int v_offset = seqlen_q_offset * seqlen_o_stride + pv_lane_head_dim_idx * 8;
-                        union_vec4_f16x2<Element> v_data;
-                        #pragma unroll
-                        for(int vec_index = 0; vec_index < 4; ++vec_index) {
-                            constexpr bool is_bf16 = std::is_same<Element, bhalf_t>::value;
-                            v_data.f16x2[vec_index][0] = DownCast<ElementAccum, Element, is_bf16>(acc_o[tile32x32_id][0].f32[vec_index]);
-                            v_data.f16x2[vec_index][1] = DownCast<ElementAccum, Element, is_bf16>(acc_o[tile32x32_id][1].f32[vec_index]);
-                        }
-
-                        auto lds = (__attribute__((address_space(3))) float*)(0);
-                        int lds_write_offset = (warp_id * 512 + pv_lane_seq_idx * 16 + pv_lane_head_dim_idx * 4 + pv_lane_seq_idx * 4) * 4;
-                        __builtin_amdgcn_sched_barrier(0);
-                        inlineasm_ds_write_b128(lds_write_offset, v_data.f32);
-                        aiter::subblock_sparse::gfx936::wait_lds_data_arrived<false>(0);
-                        #pragma unroll
-                        for(int vec_index = 0; vec_index < 2; ++vec_index) {
-                            int lds_load_offset = (warp_id * 512 + pv_lane_seq_idx * 16 + vec_index * 8 + pv_lane_head_dim_idx + pv_lane_seq_idx * 4) * 4;
-                            inline_ds_read2_b32_no_wait_bytes(lds_load_offset, v_data.u64[vec_index], 4);
-                        }
-                        aiter::subblock_sparse::gfx936::wait_lds_data_arrived<false>(0);
-
-                        if constexpr (Is_even_MN) {
-                            *(vec4_fp32*)(o_ptr + v_offset + s_offset + k_tile_idx * 32) = v_data.f32;
-                        } else {
-                            if(m_block * kBlockM + seqlen_q_offset < seqlen_q_limit) {
-                                *(vec4_fp32*)(o_ptr + v_offset + s_offset + k_tile_idx * 32) = v_data.f32;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    #endif
-    } else {
-        auto o_resource = prepare_for_buffer_load<kHeadDimV, Element, TcpSwizzle>(o_ptr);
-        #pragma unroll
-        for(int k_loop = 0; k_loop < (kHeadDimV / kBlockK); ++k_loop) {
-            #pragma unroll
-            for(int warp_m_idx = 0; warp_m_idx < ((WARP_M + 31) / 32); ++warp_m_idx) {
-                #pragma unroll
-                for(int k_tile_idx = 0; k_tile_idx < (kBlockK / 32); ++k_tile_idx) {
-                    #pragma unroll 2
-                    for(int min_tile_m = 0; min_tile_m < WARP_M / 16; ++min_tile_m) {
-                        #pragma unroll
-                        for(int vec_index = 0; vec_index < 4; ++vec_index) {
-                            int tile32x32_id = k_loop * ((WARP_M + 31) / 32) * (kBlockK / 32) + warp_m_idx * (kBlockK / 32) + k_tile_idx;
-                            int s_offset = k_loop * kBlockK;
-                            int s_offset_constexpr = k_tile_idx * 32 + vec_index * 8; /*overflow for s_offset_constexpr*/
-                            int seqlen_q_offset = (warp_id * WARP_M + warp_m_idx * 32 + pv_lane_seq_idx * (WARP_M / 16) + min_tile_m);
-                            int v_offset = seqlen_q_offset * seqlen_o_stride + pv_lane_head_dim_idx * 2;
-                            vec2_Element<Element> v_data;
-                            if constexpr (std::is_same<Element, bhalf_t>::value) {
-                            #if 1
-                                v_data[0] = DownCast<ElementAccum, Element, true>(acc_o[tile32x32_id][0].f32[vec_index]);
-                                v_data[1] = DownCast<ElementAccum, Element, true>(acc_o[tile32x32_id][1].f32[vec_index]);
-                            #else
-                                v_data[0] = inlineasm_float2bfloat16_ushort_nonan(acc_o[tile32x32_id][0].f32[vec_index]);
-                                v_data[1] = inlineasm_float2bfloat16_ushort_nonan(acc_o[tile32x32_id][1].f32[vec_index]);
-                            #endif
-                            }
-
-                            if constexpr (Is_even_MN) {
-                                inline_buffer_store_dword<vec2_Element<Element>, 1>(v_data, v_offset, o_resource, s_offset, /* immediate integer */s_offset_constexpr);
-                            } else {
-                                if(m_block * kBlockM + seqlen_q_offset < seqlen_q_limit) {
-                                    *(vec2_Element<Element>*)(o_ptr + v_offset + s_offset + s_offset_constexpr) = v_data;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if constexpr (Is_even_MN) {
-            __builtin_amdgcn_sched_barrier(0);
-            asm volatile("s_waitcnt vmcnt(0)");
-            __builtin_amdgcn_sched_barrier(0);
+        const int write = (row * 16 + head_pair * 4) * 4;
+        inlineasm_ds_write_b128(int(reinterpret_cast<uintptr_t>(scratch)) + write, bits.f32);
+        wait_lds_data_arrived<false>(0);
+        const int word = (lane >> 2) * 16 + (lane & 3);
+        union_vec2_f16x2<Element> lo, hi;
+        inline_ds_read2_b32_no_wait_bytes(int(reinterpret_cast<uintptr_t>(scratch)) + word * 4, lo.u64, 4);
+        inline_ds_read2_b32_no_wait_bytes(int(reinterpret_cast<uintptr_t>(scratch)) + (word + 8) * 4, hi.u64, 4);
+        wait_lds_data_arrived<false>(0);
+        const vec4_uint data = {uint32_t(lo.i32[0]), uint32_t(lo.i32[1]), uint32_t(hi.i32[0]), uint32_t(hi.i32[1])};
+        const int global_row = wave * 16 + (lane >> 2);
+        if (global_row < valid) {
+            *reinterpret_cast<vec4_uint*>(out + global_row * stride + tile * 32 + (lane & 3) * 8) = data;
         }
     }
-
 }
 
 }

@@ -46,32 +46,28 @@ __forceinline__ __device__ void load_kv_indices(
     }
 }
 
-__forceinline__ __device__ void prefetch_kv_indices(
-        const BsaFwdParams& params, int64_t row, int64_t slot, int64_t count,
-        uint32_t (&pending)[4]) {
-    const auto* first = params.index_ptr + row + slot * params.index_stride[3];
+// Keep the asynchronous SMEM output intact until its explicit wait. Otherwise
+// AICC may move components out of the destination SGPRs before lgkmcnt(0).
+__forceinline__ __device__ void prefetch_index_vector(
+        const BsaFwdParams& p, int64_t row, int64_t slot, int64_t count, vec4_uint& pending) {
+    const auto* first = p.index_ptr + row + slot * p.index_stride[3];
     __builtin_amdgcn_sched_barrier(0);
-    if (params.index_stride[3] == 1 && slot + 4 <= count) {
-        vec4_uint loaded;
-        asm volatile("s_load_dwordx4 %0, %1, 0\n"
-                     : "=s"(loaded) : "s"(first) : "memory");
-        #pragma unroll
-        for (int b = 0; b < 4; ++b) pending[b] = loaded[b];
+    if (p.index_stride[3] == 1 && slot + 4 <= count) {
+        asm volatile("s_load_dwordx4 %0, %1, 0\n" : "=s"(pending) : "s"(first) : "memory");
     } else {
         #pragma unroll
-        for (int b = 0; b < 4; ++b) {
-            const auto* address = slot + b < count ? first + b * params.index_stride[3] : first;
-            asm volatile("s_load_dword %0, %1, 0\n"
-                         : "=s"(pending[b]) : "s"(address) : "memory");
+        for (int i = 0; i < 4; ++i) {
+            const auto* address = slot + i < count ? first + i * p.index_stride[3] : first;
+            uint32_t x;
+            asm volatile("s_load_dword %0, %1, 0\n\ts_waitcnt lgkmcnt(0)" : "=s"(x) : "s"(address) : "memory");
+            pending[i] = x;
         }
     }
     __builtin_amdgcn_sched_barrier(0);
 }
 
-__forceinline__ __device__ void wait_kv_indices(uint32_t (&pending)[4]) {
-    asm volatile("s_waitcnt lgkmcnt(0)\n"
-                 : "+s"(pending[0]), "+s"(pending[1]), "+s"(pending[2]), "+s"(pending[3])
-                 : : "memory");
+__forceinline__ __device__ void wait_index_vector(vec4_uint& pending) {
+    asm volatile("s_waitcnt lgkmcnt(0)" : "+s"(pending) :: "memory");
     __builtin_amdgcn_sched_barrier(0);
 }
 

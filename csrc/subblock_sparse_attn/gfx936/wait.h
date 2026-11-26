@@ -6,6 +6,17 @@
 
 namespace aiter::subblock_sparse::gfx936 {
 
+template<bool Sync>
+__device__ __forceinline__ void wait_buffer_data_arrived(int count = 0) {
+    __builtin_amdgcn_sched_barrier(0);
+    if constexpr (Sync) {
+        asm volatile("s_waitcnt vmcnt(%0)\n\ts_barrier" :: "n"(count) : "memory");
+    } else {
+        asm volatile("s_waitcnt vmcnt(%0)" :: "n"(count) : "memory");
+    }
+    __builtin_amdgcn_sched_barrier(0);
+}
+
 template<const int COUNT>
 __forceinline__ __device__ void buffer_load_lds_dwordx1_wait() {
     asm volatile(

@@ -3,7 +3,6 @@
 
 #pragma once
 #include <hip/hip_bf16.h>
-#include "lds_layout.h"
 
 namespace aiter::subblock_sparse::gfx936 {
 template<typename Element_ = __hip_bfloat16>
@@ -22,12 +21,10 @@ struct BsaFwdGfx936Traits {
     static constexpr int STAGES = 2;
     static constexpr int kNThreads = kWaveSize * kNWarps;
 
-    static constexpr int kLdsTileElements = 2 * kQkLdsTileWords;
-    static constexpr int kSmemQElements = STAGES * (kBlockM / 32) * (kBlockK / 32) * kLdsTileElements;
+    static constexpr int kSmemQElements = STAGES * kBlockM * kBlockK;
     static constexpr int kLdsStageElements = 32 * kHeadDim;
     static_assert(kLdsStageElements * sizeof(Element) == 8192);
-    static constexpr int kSmemVElements = STAGES * kLdsStageElements;
-    static constexpr int kSmemKVElements = kSmemVElements;
+    static constexpr int kSmemKVElements = STAGES * kLdsStageElements;
     static constexpr int kSmemElements = kSmemQElements > kSmemKVElements ? kSmemQElements : kSmemKVElements;
     static constexpr int kSmemBytes = kSmemElements * sizeof(Element);
     static_assert(kSmemBytes == 16384, "gfx936 BM64 keeps a fixed 16KB LDS double buffer");
