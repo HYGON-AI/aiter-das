@@ -156,9 +156,97 @@ def _per_token_quant_int8(
     tl.store(scale_ptr + row_id, scale_x)
 
 
-def per_token_quant_int8(x):
+@triton.jit
+def _per_token_quant_int8_ep(
+    x_ptr,
+    xq_ptr,
+    scale_ptr,
+    topk_ids_ptr,
+    expert_mask_ptr,
+    stride_x,
+    stride_xq,
+    N,
+    topk: tl.constexpr,
+    TOPK_PAD: tl.constexpr,
+    num_experts: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row_id = tl.program_id(0)
+    ks = tl.arange(0, TOPK_PAD)
+    k_mask = ks < topk
+    experts = tl.load(
+        topk_ids_ptr + row_id.to(tl.int64) * topk + ks,
+        mask=k_mask,
+        other=-1,
+    )
+    valid = k_mask & (experts >= 0) & (experts < num_experts)
+    enabled = tl.load(
+        expert_mask_ptr + experts.to(tl.int64),
+        mask=valid,
+        other=0,
+    )
+    if tl.sum(enabled) == 0:
+        return
+
+    cols = tl.arange(0, BLOCK)
+    mask = cols < N
+    row_offset = row_id.to(tl.int64) * stride_x
+    x = tl.load(x_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
+    absmax = tl.maximum(tl.max(tl.abs(x)), 1e-10)
+    scale_x = absmax / 127.0
+    x_q = libdevice.nearbyint(x * (127.0 / absmax)).to(tl.int8)
+
+    tl.store(xq_ptr + row_id.to(tl.int64) * stride_xq + cols, x_q, mask=mask)
+    tl.store(scale_ptr + row_id, scale_x)
+
+
+def per_token_quant_int8(
+    x,
+    *,
+    topk_ids: Optional[torch.Tensor] = None,
+    num_experts: int = 0,
+    expert_mask: Optional[torch.Tensor] = None,
+):
     M = x.numel() // x.shape[-1]
     N = x.shape[-1]
+    if (
+        expert_mask is not None
+        and topk_ids is not None
+        and num_experts > 0
+        and x.ndim == 2
+        and topk_ids.shape[0] == M
+    ):
+        assert x.is_contiguous()
+        x_q = torch.empty_like(x, device=x.device, dtype=torch.int8)
+        scales = torch.empty(x.shape[:-1] + (1,),
+                             device=x.device, dtype=torch.float32)
+        BLOCK = triton.next_power_of_2(N)
+        if BLOCK >= 4096:
+            num_warps = 4
+        elif BLOCK >= 2048:
+            num_warps = 2
+        else:
+            num_warps = min(max(BLOCK // 256, 1), 8)
+        topk = topk_ids.shape[1]
+        TOPK_PAD = triton.next_power_of_2(topk)
+        _per_token_quant_int8_ep[(M,)](
+            x,
+            x_q,
+            scales,
+            topk_ids.contiguous(),
+            expert_mask,
+            stride_x=x.stride(-2),
+            stride_xq=x_q.stride(-2),
+            N=N,
+            topk=topk,
+            TOPK_PAD=TOPK_PAD,
+            num_experts=num_experts,
+            BLOCK=BLOCK,
+            num_warps=num_warps,
+            num_stages=1,
+        )
+        return x_q, scales
+
     backend = os.getenv("AITER_PTQ_I8_BACKEND", "auto")
     if backend in ("legacy", "triton"):
         pass  # triton path below
@@ -238,6 +326,53 @@ def _silu_and_mul_quant_int8_kernel(
     tl.store(scale_ptr + row_id, scale_x)
 
 
+@triton.jit
+def _silu_and_mul_quant_int8_sorted_kernel(
+    x_ptr,
+    xq_ptr,
+    scale_ptr,
+    sorted_token_ids_ptr,
+    num_valid_ids_ptr,
+    stride_x,
+    stride_xq,
+    inter_dim,
+    num_tokens,
+    topk: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    num_progs = tl.num_programs(0)
+    n_valid = tl.load(num_valid_ids_ptr)
+
+    cols = tl.arange(0, BLOCK)
+    mask = cols < inter_dim
+
+    idx = pid
+    while idx < n_valid:
+        packed = tl.load(sorted_token_ids_ptr + idx)
+        tok = packed & 0xFFFFFF
+        if tok < num_tokens:
+            slot = (packed >> 24) & 0xFF
+            row_id = tok.to(tl.int64) * topk + slot.to(tl.int64)
+            row_offset = row_id * stride_x
+            gate = tl.load(x_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
+            up = tl.load(x_ptr + row_offset + inter_dim + cols, mask=mask, other=0.0).to(tl.float32)
+            y = (gate * tl.sigmoid(gate)) * up
+
+            absmax = tl.maximum(tl.max(tl.abs(y)), 1e-10)
+            scale_x = absmax / 127.0
+            y_q = libdevice.nearbyint(y * (127.0 / absmax)).to(tl.int8)
+
+            tl.store(xq_ptr + row_id * stride_xq + cols, y_q, mask=mask)
+            tl.store(scale_ptr + row_id, scale_x)
+        idx += num_progs
+
+
+@functools.lru_cache(maxsize=None)
+def _get_device_num_cu(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
+
+
 def silu_and_mul_quant_int8(
     x: torch.Tensor,
     out_q: torch.Tensor,
@@ -246,6 +381,10 @@ def silu_and_mul_quant_int8(
     topk_ids: Optional[torch.Tensor] = None,
     num_experts: int = 0,
     expert_mask: Optional[torch.Tensor] = None,
+    sorted_token_ids: Optional[torch.Tensor] = None,
+    num_valid_ids: Optional[torch.Tensor] = None,
+    num_tokens: int = 0,
+    topk: int = 0,
 ):
     """Fused SiLU-and-mul + per-token INT8 quantization, skipping non-local EP slots."""
     assert x.is_contiguous() and out_q.is_contiguous() and out_scale.is_contiguous()
@@ -259,6 +398,32 @@ def silu_and_mul_quant_int8(
         num_warps = 2
     else:
         num_warps = min(max(BLOCK // 256, 1), 8)
+    if (
+        sorted_token_ids is not None
+        and num_valid_ids is not None
+        and num_tokens > 0
+        and topk > 0
+    ):
+        device_idx = x.device.index if x.device.index is not None else torch.cuda.current_device()
+        max_progs = max(1, 8 * _get_device_num_cu(device_idx))
+        num_progs = min(sorted_token_ids.shape[0], max_progs)
+        if num_progs > 0:
+            _silu_and_mul_quant_int8_sorted_kernel[(num_progs,)](
+                x,
+                out_q,
+                out_scale,
+                sorted_token_ids,
+                num_valid_ids,
+                stride_x=x.stride(-2),
+                stride_xq=out_q.stride(-2),
+                inter_dim=inter_dim,
+                num_tokens=num_tokens,
+                topk=topk,
+                BLOCK=BLOCK,
+                num_warps=num_warps,
+                num_stages=1,
+            )
+        return out_q, out_scale
     has_mask = expert_mask is not None and topk_ids is not None
     _silu_and_mul_quant_int8_kernel[(M,)](
         x,
@@ -287,6 +452,7 @@ def moe_sorting_ck(
     moebuf_dtype,
     block_size=32,
     expert_mask=None,
+    need_moe_buf=True,
 ):
     device = topk_ids.device
     M, topk = topk_ids.shape
@@ -304,7 +470,10 @@ def moe_sorting_ck(
         (num_experts*2,), dtype=dtypes.i32, device=device
     )
     num_valid_ids = torch.empty((1), dtype=dtypes.i32, device=device)
-    moe_buf = torch.empty((M, model_dim), dtype=moebuf_dtype, device=device)
+    moe_buf = (
+        torch.empty((M, model_dim), dtype=moebuf_dtype, device=device)
+        if need_moe_buf else None
+    )
 
 # for now, moe_sorting_fwd only support int32 topk_ids
     if topk_ids.dtype != dtypes.i32:
@@ -4477,6 +4646,7 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                                                                                     compute_dtype,
                                                                                     BM,
                                                                                     expert_mask=expert_mask,
+                                                                                    need_moe_buf=False,
                                                                                 )
 
         else:
@@ -4503,7 +4673,21 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                                                                                     compute_dtype,
                                                                                     config["BLOCK_SIZE_M"],
                                                                                     expert_mask=expert_mask,
+                                                                                    need_moe_buf=False,
                                                                                 )
+
+        if (
+            use_int8_w8a8
+            and block_shape is None
+            and curr_a1_scale is None
+            and expert_mask is not None
+        ):
+            curr_hidden_states, curr_a1_scale = per_token_quant_int8(
+                curr_hidden_states,
+                topk_ids=curr_topk_ids,
+                num_experts=global_num_experts,
+                expert_mask=expert_mask,
+            )
 
         invoke_fused_moe_kernel_marlin(curr_hidden_states,
                                 w1,
@@ -4538,14 +4722,25 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
         if fuse_silu:
             pass  # GEMM1 wrote the activated intermediate directly.
         elif use_fused_silu_quant_int8:
-            silu_and_mul_quant_int8(
-                intermediate_cache1.view(-1, N),
-                intermediate_cache2,
-                fused_a2_scale,
-                topk_ids=curr_topk_ids,
-                num_experts=global_num_experts,
-                expert_mask=expert_mask,
-            )
+            if expert_mask is not None and not use_moe_align_sorting:
+                silu_and_mul_quant_int8(
+                    intermediate_cache1.view(-1, N),
+                    intermediate_cache2,
+                    fused_a2_scale,
+                    sorted_token_ids=sorted_token_ids,
+                    num_valid_ids=num_tokens_post_padded,
+                    num_tokens=tokens_in_chunk,
+                    topk=top_k_num,
+                )
+            else:
+                silu_and_mul_quant_int8(
+                    intermediate_cache1.view(-1, N),
+                    intermediate_cache2,
+                    fused_a2_scale,
+                    topk_ids=curr_topk_ids,
+                    num_experts=global_num_experts,
+                    expert_mask=expert_mask,
+                )
             curr_a2_scale = fused_a2_scale
         elif (activation == "silu" and is_gated
                 and gemm1_alpha is None and gemm1_limit is None):

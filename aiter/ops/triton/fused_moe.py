@@ -139,6 +139,77 @@ def moe_sum_kernel(
         tl.store(output_ptrs, acc, mask=mask_n)
 
 
+@triton.heuristics({
+    "n_dividable": lambda args: (args["N"] % args["BLOCK_SIZE"]) == 0,
+})
+@triton.jit
+def moe_sum_ep_row_kernel(
+    output_ptr,             # [M, N]
+    input_ptr,              # [M, topk, N]
+    N: tl.constexpr,
+    topk: tl.constexpr,
+    TOPK_PAD: tl.constexpr,
+    routed_scaling_factor,
+    BLOCK_SIZE: tl.constexpr,
+    stride_output_m,
+    stride_input_m,
+    stride_input_k,
+    topk_ids_ptr,
+    expert_mask_ptr,
+    num_experts: tl.constexpr,
+    has_expert_mask: tl.constexpr,
+    compute_type: tl.constexpr,
+    n_dividable: tl.constexpr,
+):
+    pid_m = tl.program_id(axis=0)
+    ks = tl.arange(0, TOPK_PAD)
+    k_mask = ks < topk
+    experts = tl.load(
+        topk_ids_ptr + pid_m.to(tl.int64) * topk + ks,
+        mask=k_mask,
+        other=-1,
+    )
+    valid = k_mask & (experts >= 0) & (experts < num_experts)
+    if has_expert_mask:
+        enabled = tl.load(
+            expert_mask_ptr + experts.to(tl.int64),
+            mask=valid,
+            other=0,
+        )
+        valid = valid & (enabled != 0)
+    bit_mask = tl.sum(tl.where(valid, 1 << ks, 0))
+
+    output_row_ptr = output_ptr + pid_m.to(tl.int64) * stride_output_m
+    if bit_mask == 0:
+        zeros = tl.zeros((BLOCK_SIZE,), dtype=compute_type)
+        for n_start in tl.static_range(0, N, BLOCK_SIZE):
+            offs_n = n_start + tl.arange(0, BLOCK_SIZE)
+            if n_dividable:
+                tl.store(output_row_ptr + offs_n, zeros)
+            else:
+                tl.store(output_row_ptr + offs_n, zeros, mask=offs_n < N)
+        return
+
+    input_row_ptr = input_ptr + pid_m.to(tl.int64) * stride_input_m
+    for n_start in tl.static_range(0, N, BLOCK_SIZE):
+        offs_n = n_start + tl.arange(0, BLOCK_SIZE)
+        mask_n = offs_n < N
+        acc = tl.zeros((BLOCK_SIZE,), dtype=tl.float32)
+        for k in tl.static_range(0, topk):
+            if (bit_mask & (1 << k)) != 0:
+                in_ptrs = input_row_ptr + k * stride_input_k + offs_n
+                if n_dividable:
+                    x = tl.load(in_ptrs)
+                else:
+                    x = tl.load(in_ptrs, mask=mask_n, other=0.0)
+                acc += x.to(tl.float32)
+        acc = (acc * routed_scaling_factor).to(compute_type)
+        if n_dividable:
+            tl.store(output_row_ptr + offs_n, acc)
+        else:
+            tl.store(output_row_ptr + offs_n, acc, mask=mask_n)
+
+
 def triton_moe_sum(input_tensor,
                    output_tensor,
                    routed_scaling_factor: float = 1.0,
@@ -183,6 +254,32 @@ def triton_moe_sum(input_tensor,
         assert expert_mask.shape == (num_experts,) and expert_mask.is_contiguous()
         assert expert_mask.device == input_tensor.device and expert_mask.dtype == torch.int32
     if M == 0:
+        return output_tensor
+
+    if topk_ids is not None and M >= 256 and topk <= 32:
+        # 1 program per token: amortizes route/mask lookup across the entire row N
+        # and uses wide vectorized loads/stores (16B/thread at BLOCK_SIZE=1024, num_warps=2).
+        BLOCK_SIZE = 1024 if N >= 1024 else triton.next_power_of_2(N)
+        num_warps = 2 if BLOCK_SIZE >= 1024 else 1
+        moe_sum_ep_row_kernel[(M,)](
+            output_tensor,
+            input_tensor,
+            N=N,
+            topk=topk,
+            TOPK_PAD=triton.next_power_of_2(topk),
+            routed_scaling_factor=routed_scaling_factor,
+            BLOCK_SIZE=BLOCK_SIZE,
+            stride_output_m=output_tensor.stride(0),
+            stride_input_m=input_tensor.stride(0),
+            stride_input_k=input_tensor.stride(1),
+            topk_ids_ptr=topk_ids,
+            expert_mask_ptr=expert_mask if expert_mask is not None else topk_ids,
+            num_experts=num_experts,
+            has_expert_mask=expert_mask is not None,
+            compute_type=compute_type,
+            num_warps=num_warps,
+            num_stages=1,
+        )
         return output_tensor
 
     # 计算grid
