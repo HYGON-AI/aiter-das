@@ -230,6 +230,62 @@ def test_gfx936_variable_counts(batch, sq, sk, heads, kv_heads, capacity):
 
 
 @pytest.mark.native
+@pytest.mark.parametrize("sq,index_offset,variable", [
+    pytest.param(257, offset, variable,
+                 id=f"{'variable' if variable else 'fixed'}-offset{offset}")
+    for variable in (False, True) for offset in range(4)
+] + [pytest.param(49153, 1, False, id="qhead-offset1")])
+def test_gfx936_contiguous_index_prefetch(sq, index_offset, variable):
+    """Contiguous odd-width rows exercise four-dword prefetch at every alignment.
+
+    Zero logits give a closed-form mean of the selected block values. Distinct
+    block codes expose incorrect indices independently of any BSA reference.
+    """
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936"):
+        pytest.skip("gfx936 scalar index prefetch")
+    torch.manual_seed(79)
+    batch, heads, keep, kv_blocks = 2, 2, 129, 173
+    gq = (sq + BLOCK - 1) // BLOCK
+    q = torch.zeros(batch, sq, heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(batch, kv_blocks * BLOCK, heads, HEAD_DIM,
+                    device=q.device, dtype=q.dtype)
+    codes = (torch.randint(0, 2, (batch, heads, kv_blocks, 16), device=q.device) * 2 - 1)
+    block_values = codes.repeat(1, 1, 1, HEAD_DIM // 16).to(q.dtype)
+    v = block_values.transpose(1, 2).repeat_interleave(BLOCK, dim=1).contiguous()
+    selected = torch.rand(batch, heads, gq, kv_blocks, device=q.device).argsort(-1)[..., :keep]
+    selected = selected.sort(-1).values
+    storage = torch.full((batch * heads * gq * keep + index_offset,), -1000000,
+                         device=q.device, dtype=torch.int32)
+    index = storage[index_offset:].view(batch, heads, gq, keep)
+    index.copy_(selected)
+    counts = torch.full((batch, heads, gq), keep, device=q.device, dtype=torch.int32)
+    if variable:
+        choices = torch.tensor([8, 9, keep - 1, keep], device=q.device, dtype=torch.int32)
+        counts.copy_(choices[torch.arange(batch * heads * gq, device=q.device).view_as(counts) % 4])
+        active = torch.arange(keep, device=q.device) < counts[..., None]
+        index.masked_fill_(~active, -1000000)
+    else:
+        active = torch.ones_like(index, dtype=torch.bool)
+    # Every row has at least eight entries, so it reaches the next-group
+    # four-dword prefetch. A 129-entry row advances the address by 516 bytes.
+    assert index.is_contiguous() and index.stride(-1) == 1 and index.stride(-2) == keep
+    assert index.data_ptr() % 16 == index_offset * index.element_size()
+    assert {(index.data_ptr() + row * keep * index.element_size()) % 16
+            for row in range(4)} == {0, 4, 8, 12}
+    out, lse = aiter.bsa_attn_blk64_fwd_lse(
+        q, k, v, index, keep, q2k_block_nums=counts if variable else None)
+
+    chosen = codes[:, :, None].expand(-1, -1, gq, -1, -1).gather(
+        3, selected[..., None].expand(-1, -1, -1, -1, codes.shape[-1]))
+    means = (chosen * active[..., None]).sum(3).float() / counts[..., None]
+    expected = means.repeat(1, 1, 1, HEAD_DIM // codes.shape[-1]).repeat_interleave(
+        BLOCK, dim=2)[:, :, :sq].transpose(1, 2).to(q.dtype)
+    expected_lse = (counts.float() * BLOCK).log().repeat_interleave(BLOCK, dim=-1)[..., :sq]
+    torch.testing.assert_close(out, expected, atol=1e-3, rtol=0)
+    torch.testing.assert_close(lse, expected_lse, atol=2e-4, rtol=0)
+
+
+@pytest.mark.native
 @pytest.mark.parametrize("with_sizes", [True, False])
 def test_gfx936_variable_layout_graph_replay(with_sizes):
     """A captured call must follow changed counts and K/V data on every replay."""
