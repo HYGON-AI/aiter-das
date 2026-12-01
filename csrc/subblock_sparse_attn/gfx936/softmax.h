@@ -10,6 +10,26 @@
 
 namespace aiter::subblock_sparse::gfx936 {
 
+// Tail-only column coordinates must not become loop-carried VGPR state.
+__device__ __forceinline__ void apply_mask_gfx936(vec4_Accum<float> scores[2][4], int size) {
+    int lane = threadIdx.x & 63;
+    asm volatile("" : "+v"(lane));
+    lane &= 63;
+    #pragma unroll
+    for (int tile = 0; tile < 2; ++tile) {
+        #pragma unroll
+        for (int fragment = 0; fragment < 2; ++fragment) {
+            #pragma unroll
+            for (int component = 0; component < 4; ++component) {
+                const int col = (lane >> 5) * 16 + ((lane >> 4) & 1) * 8 + tile * 32 + fragment * 4 + component;
+                if (col >= size) {
+                    scores[tile][fragment * 2].f32[component] = -INFINITY;
+                }
+            }
+        }
+    }
+}
+
 template<bool zero_init=true, typename Operator, int OpType, typename DataType0, typename DataType1, int WARP_M, int WARP_N>
 __device__ inline void thread_reduce_max(const DataType0 tensor[((WARP_M + 31) / 32) * (WARP_N / 32)][4], DataType1 *summary, Operator &op, DataType1 *summary_cur=nullptr) {
     if(zero_init == true) {

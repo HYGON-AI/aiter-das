@@ -1038,6 +1038,7 @@
         "flags_extra_cc": [],
         "flags_extra_hip": [
             "module_vgpr_compiler_flag(module_name)",
+            "'-Xarch_gfx936 -mllvm=-disable-code-sink' if 'gfx936' in get_gfx().split(';') else None",
             "'-ffast-math'",
             "'-fno-finite-math-only'",
             "'-DAITER_SBSA_HAS_GFX936' if 'gfx936' in get_gfx().split(';') else None",

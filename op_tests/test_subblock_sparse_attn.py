@@ -136,6 +136,350 @@ def test_dense_equivalence(seqlen, heads, batch):
     assert_close(out, dense_reference(q, k, v), "dense-equivalence")
     assert torch.isfinite(out.float()).all()
 
+
+@pytest.mark.native
+@pytest.mark.parametrize(
+    "batch,sq,sk,heads,keep,kv_heads,strided,with_sizes",
+    [(2, 65536, 16384, 2, 128, 2, False, True),
+     (1, 65537, 65557, 2, 129, 1, True, True),
+     (1, 70001, 32769, 2, 256, 2, False, True),
+     (2, 65599, 32768, 3, 257, 1, True, True),
+     (1, 81920, 65557, 2, 513, 2, False, True),
+     (1, 65537, 65557, 2, 513, 1, True, False)],
+)
+def test_gfx936_kv_strides_preserve_order(batch, sq, sk, heads, keep, kv_heads, strided, with_sizes):
+    """Direct reads and compatibility copies preserve each Q64's selection."""
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936"):
+        pytest.skip("gfx936 KV backend")
+    torch.manual_seed(19)
+    q = torch.randn(batch, heads, sq, HEAD_DIM, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    k = torch.randn(batch, kv_heads, sk, HEAD_DIM * (2 if strided else 1), device="cuda", dtype=torch.bfloat16)
+    if strided:
+        k = k[..., 1::2]
+    k = k.transpose(1, 2)
+    v = torch.randn(batch, kv_heads, sk, HEAD_DIM * 2, device="cuda", dtype=torch.bfloat16)
+    v = v[..., 1::2].transpose(1, 2)  # Non-unit D stride and storage offset.
+    gq, gk = (sq + 63) // 64, (sk + 63) // 64
+    selected = torch.rand(batch, heads, gq, gk - 1, device="cuda").topk(keep - 1, dim=-1).indices
+    selected = selected.to(torch.int32)  # Independent, unsorted selections.
+    index = torch.cat((selected, torch.full((batch, heads, gq, 1), gk - 1, device="cuda", dtype=torch.int32)), dim=-1)
+    if strided:
+        storage = torch.empty(batch, heads, gq, keep * 2 + 3, device="cuda", dtype=torch.int32)
+        view = storage[..., 1:1 + keep * 2:2]
+        view.copy_(index)
+        index = view
+    sizes = aiter.block_sizes_for(sk, q.device) if with_sizes else None
+    # Fixed and explicit per-row counts must agree, including LSE and striding.
+    counts = torch.full((batch, heads, gq), keep, device="cuda", dtype=torch.int32)
+    want, want_lse = aiter.bsa_attn_blk64_fwd_lse(q, k, v, index, keep, sizes, counts)
+    got, got_lse = aiter.bsa_attn_blk64_fwd_lse(q, k, v, index, keep, sizes)
+    assert torch.equal(got, want)
+    assert torch.equal(got_lse, want_lse)
+    assert torch.isfinite(got).all()
+    # Caller buffers may alias Q and have a different layout from the temporary.
+    aliased = aiter.bsa_attn_blk64_fwd(q, k, v, index, keep, sizes, out=q)
+    assert aliased.data_ptr() == q.data_ptr()
+    assert torch.equal(aliased, want)
+
+
+@pytest.mark.native
+@pytest.mark.parametrize("batch,sq,sk,heads,kv_heads,capacity", [
+    (1, 4097, 8193, 2, 2, 129),
+    (2, 81983, 4097, 3, 1, 33),
+])
+def test_gfx936_variable_counts(batch, sq, sk, heads, kv_heads, capacity):
+    """Each batch/head/Q64 keeps its count and ignores inactive index slots."""
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936"):
+        pytest.skip("gfx936 KV backend")
+    torch.manual_seed(31)
+    q = torch.randn(batch, sq, heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(batch, sk, kv_heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    gq, gk = (sq + 63) // 64, (sk + 63) // 64
+    prefix = torch.rand(batch, heads, gq, gk - 1, device="cuda").argsort(dim=-1)[..., :capacity-1].to(torch.int32)
+    index = torch.cat((prefix, torch.full((batch, heads, gq, 1), gk-1,
+                                        device="cuda", dtype=torch.int32)), dim=-1)
+    storage = torch.empty(batch, heads, gq*2+1, device="cuda", dtype=torch.int32)
+    nums = storage[..., 1::2]
+    choices = torch.tensor([0, 1, 3, 4, 7, 8, capacity-1, capacity], device="cuda", dtype=torch.int32)
+    nums.copy_(choices[torch.arange(batch*heads*gq, device="cuda").view(batch, heads, gq) % len(choices)])
+    # Put the partial KV block last in each nonempty row; poison inactive slots.
+    slots = torch.arange(capacity, device="cuda").view(1, 1, 1, capacity)
+    index = torch.where(slots == nums[..., None]-1, gk-1, index)
+    index = torch.where(slots < nums[..., None], index, -1000000).to(torch.int32)
+    sizes = aiter.block_sizes_for(sk, q.device)
+    # Explicit counts override this deliberately unrelated fixed-count argument.
+    got, lse = aiter.bsa_attn_blk64_fwd_lse(q, k, v, index, 0, sizes, nums)
+    for bi in range(batch):
+        for hi in range(heads):
+            for qi in sorted({0, 1, 6, 7, gq//2, gq-1}):
+                start, stop = qi*64, min((qi+1)*64, sq)
+                count = int(nums[bi, hi, qi])
+                if count == 0:
+                    assert torch.count_nonzero(got[bi, start:stop, hi]) == 0
+                    assert torch.isneginf(lse[bi, hi, start:stop]).all()
+                    continue
+                ids = index[bi, hi, qi, :count].to(torch.int64)
+                tokens = (ids[:, None]*64 + torch.arange(64, device="cuda")).flatten()
+                tokens = tokens[tokens < sk]
+                kh = 0 if kv_heads == 1 else hi
+                scores = q[bi, start:stop, hi].float() @ k[bi, tokens, kh].float().T * HEAD_DIM**-0.5
+                want = (scores.softmax(-1) @ v[bi, tokens, kh].float()).to(q.dtype)
+                assert_close(got[bi, start:stop, hi], want, "variable-count row")
+                torch.testing.assert_close(lse[bi, hi, start:stop], scores.logsumexp(-1), atol=2e-3, rtol=2e-3)
+
+
+@pytest.mark.native
+@pytest.mark.parametrize("sq,index_offset,variable", [
+    pytest.param(257, offset, variable,
+                 id=f"{'variable' if variable else 'fixed'}-offset{offset}")
+    for variable in (False, True) for offset in range(4)
+] + [pytest.param(49153, 1, False, id="qhead-offset1")])
+def test_gfx936_contiguous_index_prefetch(sq, index_offset, variable):
+    """Contiguous odd-width rows exercise four-dword prefetch at every alignment.
+
+    Zero logits give a closed-form mean of the selected block values. Distinct
+    block codes expose incorrect indices independently of any BSA reference.
+    """
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936"):
+        pytest.skip("gfx936 scalar index prefetch")
+    torch.manual_seed(79)
+    batch, heads, keep, kv_blocks = 2, 2, 129, 173
+    gq = (sq + BLOCK - 1) // BLOCK
+    q = torch.zeros(batch, sq, heads, HEAD_DIM, device="cuda", dtype=torch.bfloat16)
+    k = torch.zeros(batch, kv_blocks * BLOCK, heads, HEAD_DIM,
+                    device=q.device, dtype=q.dtype)
+    codes = (torch.randint(0, 2, (batch, heads, kv_blocks, 16), device=q.device) * 2 - 1)
+    block_values = codes.repeat(1, 1, 1, HEAD_DIM // 16).to(q.dtype)
+    v = block_values.transpose(1, 2).repeat_interleave(BLOCK, dim=1).contiguous()
+    selected = torch.rand(batch, heads, gq, kv_blocks, device=q.device).argsort(-1)[..., :keep]
+    selected = selected.sort(-1).values
+    storage = torch.full((batch * heads * gq * keep + index_offset,), -1000000,
+                         device=q.device, dtype=torch.int32)
+    index = storage[index_offset:].view(batch, heads, gq, keep)
+    index.copy_(selected)
+    counts = torch.full((batch, heads, gq), keep, device=q.device, dtype=torch.int32)
+    if variable:
+        choices = torch.tensor([8, 9, keep - 1, keep], device=q.device, dtype=torch.int32)
+        counts.copy_(choices[torch.arange(batch * heads * gq, device=q.device).view_as(counts) % 4])
+        active = torch.arange(keep, device=q.device) < counts[..., None]
+        index.masked_fill_(~active, -1000000)
+    else:
+        active = torch.ones_like(index, dtype=torch.bool)
+    # Every row has at least eight entries, so it reaches the next-group
+    # four-dword prefetch. A 129-entry row advances the address by 516 bytes.
+    assert index.is_contiguous() and index.stride(-1) == 1 and index.stride(-2) == keep
+    assert index.data_ptr() % 16 == index_offset * index.element_size()
+    assert {(index.data_ptr() + row * keep * index.element_size()) % 16
+            for row in range(4)} == {0, 4, 8, 12}
+    out, lse = aiter.bsa_attn_blk64_fwd_lse(
+        q, k, v, index, keep, q2k_block_nums=counts if variable else None)
+
+    chosen = codes[:, :, None].expand(-1, -1, gq, -1, -1).gather(
+        3, selected[..., None].expand(-1, -1, -1, -1, codes.shape[-1]))
+    means = (chosen * active[..., None]).sum(3).float() / counts[..., None]
+    expected = means.repeat(1, 1, 1, HEAD_DIM // codes.shape[-1]).repeat_interleave(
+        BLOCK, dim=2)[:, :, :sq].transpose(1, 2).to(q.dtype)
+    expected_lse = (counts.float() * BLOCK).log().repeat_interleave(BLOCK, dim=-1)[..., :sq]
+    torch.testing.assert_close(out, expected, atol=1e-3, rtol=0)
+    torch.testing.assert_close(lse, expected_lse, atol=2e-4, rtol=0)
+
+
+@pytest.mark.native
+@pytest.mark.parametrize("with_sizes", [True, False])
+def test_gfx936_variable_layout_graph_replay(with_sizes):
+    """A captured call must follow changed counts and K/V data on every replay."""
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith("gfx936"):
+        pytest.skip("gfx936 KV backend")
+    torch.manual_seed(37)
+    batch, seqlen, heads = 2, 8193, 2
+    q, k, v = [torch.randn(batch, seqlen, heads, HEAD_DIM,
+                          device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+    # K can be read directly while V needs a strided copy in the ordinary
+    # layout. Exercise the independent preparation decisions in graph replay.
+    v = torch.randn(batch, heads, seqlen, HEAD_DIM * 2,
+                    device="cuda", dtype=torch.bfloat16)[..., 1::2].transpose(1, 2)
+    blocks = (seqlen + 63) // 64
+    index = torch.arange(blocks, device="cuda", dtype=torch.int32).expand(
+        batch, heads, blocks, blocks).contiguous()
+    counts = torch.full((batch, heads, blocks), blocks, device="cuda", dtype=torch.int32)
+    sizes = aiter.block_sizes_for(seqlen, q.device) if with_sizes else None
+
+    def call():
+        return aiter.bsa_attn_blk64_fwd_lse(q, k, v, index, 0, sizes, counts)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        call()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        output, lse = call()
+    for active in [0, 1, blocks, 1, 0, blocks]:
+        counts.fill_(active)
+        if active == blocks:
+            index.copy_(torch.arange(blocks, device="cuda", dtype=torch.int32))
+        else:
+            index.fill_(-1000000)
+            if active:
+                index[..., 0] = blocks - 1
+        k.neg_()
+        v.neg_()
+        graph.replay()
+        if active == 0:
+            assert torch.count_nonzero(output) == 0
+            assert torch.isneginf(lse).all()
+        elif active == 1:
+            # One real token in the final KV64. Without sizes, the other 63
+            # padded tokens have zero K/V and still participate in softmax.
+            logits = (q.float() * k[:, -1:, :, :].float()).sum(-1) * HEAD_DIM**-0.5
+            if with_sizes:
+                want = v[:, -1:, :, :].expand_as(q)
+                want_lse = logits.transpose(1, 2)
+            else:
+                normalization = torch.logaddexp(logits, torch.full_like(logits, math.log(63)))
+                want = ((logits - normalization).exp()[..., None] * v[:, -1:, :, :].float()).to(q.dtype)
+                want_lse = normalization.transpose(1, 2)
+            assert_close(output, want, "partial KV64")
+            torch.testing.assert_close(lse, want_lse, atol=2e-3, rtol=2e-3)
+        else:
+            if with_sizes:
+                want = dense_reference(q, k, v)
+            else:
+                padding = torch.zeros(batch, blocks*64-seqlen, heads, HEAD_DIM,
+                                      device=q.device, dtype=q.dtype)
+                want = dense_reference(q, torch.cat((k, padding), 1), torch.cat((v, padding), 1))
+            assert_close(output, want, "full KV")
+
+
+@pytest.mark.native
+@pytest.mark.parametrize("batch,heads", [(1, 8), (2, 8), (1, 16), (1, 32)])
+@pytest.mark.parametrize("with_sizes", [True, False])
+def test_gfx936_qhead_graph_replay(batch, heads, with_sizes):
+    """Fixed-count dispatch follows updated indices on every Graph replay.
+
+    Explicit per-row counts provide an equivalent kernel specialization for
+    comparison. Exercise Q/head batches, a partial Q/KV tile, strided indices,
+    both KV layouts, batch offsets and LSE through the public API.
+    """
+    props = torch.cuda.get_device_properties(0)
+    if not props.gcnArchName.startswith("gfx936"):
+        pytest.skip("gfx936 Q/head dispatch")
+    torch.manual_seed(47)
+    # Cross two cohorts so balancing creates multiple Q batches. At <=192
+    # VGPR this backend targets four resident CTAs per CU.
+    sq = 4 * props.multi_processor_count * 4 * BLOCK + 1
+    sk, keep = 65535, 128
+    q = torch.randn(batch, heads, sq, HEAD_DIM, device="cuda", dtype=torch.bfloat16).transpose(1, 2)
+    k, v = [torch.randn(batch, sk, heads, HEAD_DIM, device="cuda", dtype=q.dtype)
+            for _ in range(2)]
+    if not with_sizes:
+        k, v = [x.transpose(1, 2).contiguous().transpose(1, 2) for x in (k, v)]
+    gq, gk = (sq + BLOCK - 1) // BLOCK, (sk + BLOCK - 1) // BLOCK
+    storage = torch.empty(batch, heads, gq, keep * 2 + 1, device="cuda", dtype=torch.int32)
+    index = storage[..., 1::2]
+    shared = torch.arange(keep, device="cuda", dtype=torch.int32)
+    index.copy_(shared)
+    counts = torch.full((batch, heads, gq), keep, device="cuda", dtype=torch.int32)
+    sizes = aiter.block_sizes_for(sk, q.device) if with_sizes else None
+
+    def call(block_nums=None):
+        return aiter.bsa_attn_blk64_fwd_lse(q, k, v, index, keep, sizes, block_nums)
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        call()
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=stream):
+        output, lse = call()
+
+    for pattern in ["shared", "random", "window", "shared", "random"]:
+        if pattern == "shared":
+            index.copy_(shared)
+        elif pattern == "window":
+            rows = torch.arange(gq, device="cuda", dtype=torch.int32) % (gk - keep + 1)
+            index.copy_(rows[:, None] + shared)
+        else:
+            picks = torch.rand(batch, heads, gq, gk, device="cuda").topk(keep, dim=-1).indices
+            index.copy_(picks.sort(dim=-1).values.to(torch.int32))
+        q.neg_()
+        k.mul_(0.999)
+        graph.replay()
+        want, want_lse = call(counts)
+        assert torch.equal(output, want), pattern
+        assert torch.equal(lse, want_lse), pattern
+
+
+@pytest.mark.native
+@pytest.mark.parametrize(
+    'sq,batch,heads,kv_heads,variable,with_sizes',
+    [(49151, 2, 2, 2, True, True),
+     (49152, 2, 2, 2, True, True),
+     (49153, 2, 2, 1, True, True),
+     (81921, 2, 3, 3, True, False),
+     (81921, 1, 1, 1, False, True),
+     (49152, 1, 2, 1, False, False),
+     (49153, 1, 3, 3, False, True)],
+)
+def test_gfx936_qhead_offsets_and_boundary(sq, batch, heads, kv_heads, variable, with_sizes):
+    """Check Q, KV, index, count, output and LSE offsets against closed-form softmax.
+
+    The first KV64 contains 64 identical keys/values; the second contains one
+    real token. Distinct batch/head vectors and query rows expose misplaced
+    slices. Empty rows and one/two-block rows expose count and index offsets.
+    """
+    if not torch.cuda.get_device_properties(0).gcnArchName.startswith('gfx936'):
+        pytest.skip('gfx936 Q/head scheduling')
+    torch.manual_seed(71)
+    q = torch.randn(batch, heads, sq, 128, device='cuda', dtype=torch.bfloat16).transpose(1, 2)
+    d = torch.arange(128, device='cuda', dtype=torch.float32)
+    identity = torch.arange(batch * kv_heads, device='cuda', dtype=torch.float32).reshape(batch, 1, kv_heads, 1)
+    key0 = ((d - 64) * .0005 + identity * .003).to(q.dtype)
+    key1 = (-key0.float() * .75 + .01).to(q.dtype)
+    value0 = (d * .0007 + (identity + 1) * .04).to(q.dtype)
+    value1 = (-value0.float() * .6 + d * .0002).to(q.dtype)
+    k = torch.cat((key0.expand(batch, 64, kv_heads, 128), key1), dim=1)
+    v = torch.cat((value0.expand(batch, 64, kv_heads, 128), value1), dim=1)
+    blocks = (sq + 63) // 64
+    qb = torch.arange(blocks, device='cuda')[None, None, :]
+    h = torch.arange(heads, device='cuda')[None, :, None]
+    b = torch.arange(batch, device='cuda')[:, None, None]
+    counts = ((qb + h + b) % 3).to(torch.int32) if variable else torch.full(
+        (batch, heads, blocks), 2, device='cuda', dtype=torch.int32)
+    one_tail = ((qb + h) % 2 != 0).expand(batch, heads, blocks)
+    storage = torch.full((batch, heads, blocks, 5), -1000000, device='cuda', dtype=torch.int32)
+    index = storage[..., 1::2]
+    index[..., 0] = torch.where(counts == 1, one_tail.to(torch.int32), 0)
+    index[..., 0].masked_fill_(counts == 0, -1000000)
+    index[..., 1] = torch.where(counts == 2, 1, -1000000)
+    count_storage = torch.empty(batch, heads, blocks * 2 + 1, device='cuda', dtype=torch.int32)
+    strided_counts = count_storage[..., 1::2]
+    strided_counts.copy_(counts)
+    sizes = aiter.block_sizes_for(65, q.device) if with_sizes else None
+    out, lse = aiter.bsa_attn_blk64_fwd_lse(
+        q, k, v, index, 0 if variable else 2, sizes,
+        strided_counts if variable else None)
+
+    row_counts = counts.repeat_interleave(64, -1)[..., :sq].transpose(1, 2)
+    row_tail = one_tail.repeat_interleave(64, -1)[..., :sq].transpose(1, 2)
+    use0 = (row_counts == 2) | ((row_counts == 1) & ~row_tail)
+    use1 = (row_counts == 2) | ((row_counts == 1) & row_tail)
+    logits0 = (q.float() * key0.float()).sum(-1) * 128**-.5
+    logits1 = (q.float() * key1.float()).sum(-1) * 128**-.5
+    mass0 = torch.where(use0, logits0 + math.log(64), -float('inf'))
+    mass1 = torch.where(use1, logits1, -float('inf'))
+    logz = torch.logaddexp(mass0, mass1)
+    if not with_sizes:
+        logz = torch.logaddexp(logz, torch.where(use1, math.log(63), -float('inf')))
+    w0 = torch.where(use0, (mass0 - logz).exp(), 0)
+    w1 = torch.where(use1, (mass1 - logz).exp(), 0)
+    expected = (w0[..., None] * value0.float() + w1[..., None] * value1.float()).to(q.dtype)
+    torch.testing.assert_close(out, expected, atol=.008, rtol=.025)
+    torch.testing.assert_close(lse, logz.transpose(1, 2), atol=.002, rtol=.002)
+
 @pytest.mark.native
 @pytest.mark.parametrize("sparsity", [0.5, 0.75])
 @pytest.mark.parametrize("seqlen", [512, 1024])

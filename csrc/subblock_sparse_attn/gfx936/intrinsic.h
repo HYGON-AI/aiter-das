@@ -4,38 +4,11 @@
 #pragma once
 #include <hip/hip_runtime.h>
 #include "../common/numeric_types.h"
-#include "lds_layout.h"
 
 namespace aiter::subblock_sparse::gfx936 {
 
 extern __device__ __attribute__((const)) float __llvm_exp2_f32(float) __asm("llvm.exp2.f32");
 extern __device__ __attribute__((const)) int64_t __builtin_hcu_mov_b64(int64_t) __asm("llvm.hcu.mov64");
-
-template<typename src_type, typename dst_type = float, int dword_count = 1, int auxiliary = 0>
-__forceinline__ __device__ void builtin_buffer_load_dword_lds(
-    src_type* const shared_addr, const vec4_uint rsrc,
-    const int& lds_offset, const int gvOffset_s, const int& gvOffset_v) {
-    constexpr int bytes_per_element = sizeof(dst_type);
-    dst_type* ptr = reinterpret_cast<dst_type*>(shared_addr) + lds_offset;
-
-    __builtin_hcu_raw_buffer_load_lds(rsrc, ptr, dword_count * 4, gvOffset_v * bytes_per_element, gvOffset_s * bytes_per_element, 0, auxiliary);
-}
-
-template<typename DataType, int shfl_count = 2>
-__forceinline__ __device__ void inline_buffer_load_dword_lds(
-    DataType* const shared_addr, const vec4_uint global_addr,
-    const int& lds_offset, const int& gvOffset_s, const int& gvOffset_v) {
-    int lds_addr = reinterpret_cast<size_t>(shared_addr) + (lds_offset << shfl_count);
-    int offset_s = gvOffset_s << shfl_count;
-    int offset_v = gvOffset_v << shfl_count;
-
-    asm volatile(
-        "s_mov_b32 m0, %1\n\t"
-        "buffer_load_dword %0, %2, %3, offen offset:0 lds\n"
-        :
-        : "v"(offset_v), "s"(lds_addr), "s"(global_addr), "s"(offset_s)
-        : "memory");
-}
 
 template<typename DataType, int shfl_count = 2>
 __forceinline__ __device__ void inline_buffer_load_dwordx4_lds(
@@ -51,12 +24,6 @@ __forceinline__ __device__ void inline_buffer_load_dwordx4_lds(
         :
         : "v"(offset_v), "s"(lds_addr), "s"(global_addr), "s"(offset_s)
         : "memory");
-}
-
-template<typename VEC>
-__forceinline__ __device__ void inline_ds_read_b32_wait(
-    VEC* const shared_addr, const int& lds_offset, VEC& reg_val) {
-    reg_val = shared_addr[lds_offset];
 }
 
 template<typename VEC>
@@ -84,44 +51,6 @@ __forceinline__ __device__ void inline_ds_read2_b32_no_wait_bytes(
         : "=v"(reg_val)
         : "v"(lds_offset), "B"(offset1)
         : "memory");
-}
-
-template<typename DataType>
-__forceinline__ __device__ void qk_builtin_buffer_load_dword_lds(
-    DataType* const shared_addr, const vec4_uint global_addr,
-    int lds_offset, int offset_s, int offset_v) {
-    const int group = (lds_offset >> 6) & 7;
-    const int column = threadIdx.x & 15;
-    offset_v += (column ^ qk_lds_xor_mask<false>(group)) - column;
-    builtin_buffer_load_dword_lds(shared_addr, global_addr, lds_offset, offset_s, offset_v);
-}
-
-template<typename DataType, int shfl_count = 2>
-__forceinline__ __device__ void qk_buffer_load_dword_lds(
-    DataType* const shared_addr, const vec4_uint global_addr,
-    int lds_offset, int offset_s, int offset_v) {
-    static_assert(shfl_count == 2, "Q/K writes use dword offsets");
-    const int group = (lds_offset >> 6) & 7;
-    const int column = threadIdx.x & 15;
-    offset_v += (column ^ qk_lds_xor_mask<true>(group)) - column;
-    inline_buffer_load_dword_lds<DataType, shfl_count>(
-        shared_addr, global_addr, lds_offset, offset_s, offset_v);
-}
-
-template<class DataType, const int shfl_count>
-__forceinline__ __device__ void inline_buffer_store_dword(
-        const DataType v_data, const int& v_offset,
-        const vec4_uint global_addr, const int& s_offset,
-        const int s_constant=0) {
-    int v_offset_bytes = v_offset << shfl_count;
-    int s_offset_bytes = s_offset << shfl_count;
-    const int s_constant_bytes = s_constant << shfl_count;
-
-    asm volatile(
-        "buffer_store_dword %0, %1, %2, %3, offen offset:%4\n"
-        :: "v"(v_data), "v"(v_offset_bytes), "s"(global_addr),
-           "s"(s_offset_bytes), "B"(s_constant_bytes)
-        :);
 }
 
 template<typename VEC>
