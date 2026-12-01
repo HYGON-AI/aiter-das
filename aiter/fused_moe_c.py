@@ -299,8 +299,10 @@ def _silu_and_mul_quant_int8_kernel(
     stride_x,
     stride_xq,
     inter_dim,
+    limit,
     num_experts: tl.constexpr,
     HAS_EXPERT_MASK: tl.constexpr,
+    CLAMP_MODE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     row_id = tl.program_id(0)
@@ -316,7 +318,16 @@ def _silu_and_mul_quant_int8_kernel(
     row_offset = row_id.to(tl.int64) * stride_x
     gate = tl.load(x_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
     up = tl.load(x_ptr + row_offset + inter_dim + cols, mask=mask, other=0.0).to(tl.float32)
-    y = (gate * tl.sigmoid(gate)) * up
+    if CLAMP_MODE == 1:
+        gate = tl.minimum(gate, limit)
+        up = tl.minimum(tl.maximum(up, -limit), limit)
+        y = (gate * tl.sigmoid(gate)) * up
+    elif CLAMP_MODE == 2:
+        silu_gate = tl.minimum(gate * tl.sigmoid(gate), limit)
+        up = tl.minimum(tl.maximum(up, -limit), limit)
+        y = silu_gate * up
+    else:
+        y = (gate * tl.sigmoid(gate)) * up
 
     absmax = tl.maximum(tl.max(tl.abs(y)), 1e-10)
     scale_x = absmax / 127.0
@@ -337,7 +348,9 @@ def _silu_and_mul_quant_int8_sorted_kernel(
     stride_xq,
     inter_dim,
     num_tokens,
+    limit,
     topk: tl.constexpr,
+    CLAMP_MODE: tl.constexpr,
     BLOCK: tl.constexpr,
 ):
     pid = tl.program_id(0)
@@ -357,7 +370,16 @@ def _silu_and_mul_quant_int8_sorted_kernel(
             row_offset = row_id * stride_x
             gate = tl.load(x_ptr + row_offset + cols, mask=mask, other=0.0).to(tl.float32)
             up = tl.load(x_ptr + row_offset + inter_dim + cols, mask=mask, other=0.0).to(tl.float32)
-            y = (gate * tl.sigmoid(gate)) * up
+            if CLAMP_MODE == 1:
+                gate = tl.minimum(gate, limit)
+                up = tl.minimum(tl.maximum(up, -limit), limit)
+                y = (gate * tl.sigmoid(gate)) * up
+            elif CLAMP_MODE == 2:
+                silu_gate = tl.minimum(gate * tl.sigmoid(gate), limit)
+                up = tl.minimum(tl.maximum(up, -limit), limit)
+                y = silu_gate * up
+            else:
+                y = (gate * tl.sigmoid(gate)) * up
 
             absmax = tl.maximum(tl.max(tl.abs(y)), 1e-10)
             scale_x = absmax / 127.0
@@ -385,12 +407,23 @@ def silu_and_mul_quant_int8(
     num_valid_ids: Optional[torch.Tensor] = None,
     num_tokens: int = 0,
     topk: int = 0,
+    limit: Optional[float] = None,
+    clamp_mode: int = 0,
 ):
-    """Fused SiLU-and-mul + per-token INT8 quantization, skipping non-local EP slots."""
+    """Fused SiLU-and-mul + per-token INT8 quantization, skipping non-local EP slots.
+
+    clamp_mode:
+      0 - standard SiLU(gate) * up
+      1 - SiLU(min(gate, limit)) * clamp(up, -limit, limit)       (silu + gemm1_limit)
+      2 - min(SiLU(gate), limit) * clamp(up, -limit, limit)       (swiglustep)
+    """
     assert x.is_contiguous() and out_q.is_contiguous() and out_scale.is_contiguous()
     M = x.shape[0]
     inter_dim = out_q.shape[-1]
     assert x.shape[-1] == 2 * inter_dim
+    if limit is not None and clamp_mode == 0:
+        clamp_mode = 1
+    limit_val = float(limit) if clamp_mode != 0 and limit is not None else 0.0
     BLOCK = triton.next_power_of_2(inter_dim)
     if BLOCK >= 4096:
         num_warps = 4
@@ -418,7 +451,9 @@ def silu_and_mul_quant_int8(
                 stride_xq=out_q.stride(-2),
                 inter_dim=inter_dim,
                 num_tokens=num_tokens,
+                limit=limit_val,
                 topk=topk,
+                CLAMP_MODE=clamp_mode,
                 BLOCK=BLOCK,
                 num_warps=num_warps,
                 num_stages=1,
@@ -434,8 +469,10 @@ def silu_and_mul_quant_int8(
         stride_x=x.stride(-2),
         stride_xq=out_q.stride(-2),
         inter_dim=inter_dim,
+        limit=limit_val,
         num_experts=num_experts if has_mask else 0,
         HAS_EXPERT_MASK=has_mask,
+        CLAMP_MODE=clamp_mode,
         BLOCK=BLOCK,
         num_warps=num_warps,
         num_stages=1,
@@ -1761,9 +1798,11 @@ def moe_align_block_size(
                              dtype=torch.int32,
                              device=topk_ids.device)
     max_num_m_blocks = triton.cdiv(max_num_tokens_padded, block_size)
-    expert_ids = torch.empty((max_num_m_blocks, ),
-                             dtype=torch.int32,
-                             device=topk_ids.device)
+    expert_ids = (
+        torch.zeros((max_num_m_blocks, ), dtype=torch.int32, device=topk_ids.device)
+        if expert_map is not None
+        else torch.empty((max_num_m_blocks, ), dtype=torch.int32, device=topk_ids.device)
+    )
     num_tokens_post_pad = torch.empty((1),
                                       dtype=torch.int32,
                                       device=topk_ids.device)
@@ -4474,11 +4513,19 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
         use_int8_w8a8
         and block_shape is None
         and a2_scale is None
-        and activation == "silu"
         and is_gated
         and gemm1_alpha is None
-        and gemm1_limit is None
+        and activation in ("silu", "swiglustep")
     )
+    if activation == "swiglustep":
+        fused_silu_clamp_mode = 2
+        fused_silu_limit = 7.0 if gemm1_limit is None else float(gemm1_limit)
+    elif gemm1_limit is not None:
+        fused_silu_clamp_mode = 1
+        fused_silu_limit = float(gemm1_limit)
+    else:
+        fused_silu_clamp_mode = 0
+        fused_silu_limit = None
     if use_fused_silu_quant_int8:
         intermediate_cache2 = torch.empty((M * top_k_num, N // 2),
                                           device=hidden_states.device,
@@ -4731,6 +4778,8 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                     num_valid_ids=num_tokens_post_padded,
                     num_tokens=tokens_in_chunk,
                     topk=top_k_num,
+                    limit=fused_silu_limit,
+                    clamp_mode=fused_silu_clamp_mode,
                 )
             else:
                 silu_and_mul_quant_int8(
@@ -4740,6 +4789,8 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                     topk_ids=curr_topk_ids,
                     num_experts=global_num_experts,
                     expert_mask=expert_mask,
+                    limit=fused_silu_limit,
+                    clamp_mode=fused_silu_clamp_mode,
                 )
             curr_a2_scale = fused_a2_scale
         elif (activation == "silu" and is_gated
