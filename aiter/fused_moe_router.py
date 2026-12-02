@@ -362,8 +362,15 @@ def _moe_c_execute(ctx: FusedMoeExecContext):
     extra = plan.extra
     w1_zp, w2_zp = ctx.w1_zp, ctx.w2_zp
     # w4a16 在匹配层被拒绝（见 _moe_c_match），其 scale 重排分支不可达；
-    # 其余家族的 scale 原样透传（w8a8/w8a16/w4a8/wfp4a8 均如此）。
+    # W4A8 scale 已在准备阶段转为 fp32 S/16，其余家族原样透传。
     w1_scale, w2_scale = ctx.w1_scale, ctx.w2_scale
+    if problem.quant_kind == "w4a8":
+        import torch
+
+        if any(s is None or s.dtype != torch.float32 for s in (w1_scale, w2_scale)):
+            raise ValueError("fused_moe: W4A8 moe_c requires prepared fp32 weight scales")
+        # C++ ABI expects int8_t*; keep uint8 in PreparedMoe for INT4 dtype inference.
+        w1, w2 = w1.view(torch.int8), w2.view(torch.int8)
     block_shape = list(problem.block_shape) if problem.block_shape else None
     out = moe_c_fused_experts(
         ctx.hidden_states,
@@ -598,19 +605,21 @@ def _moe_c_match(problem: FusedMoeProblem) -> bool:
         return False
     if not _activation_ok(problem, "moe_c"):
         return False
+    if problem.activation == "situ" and not problem.g1u1:
+        return False
     if _looks_like_mxfp(problem):
         return False
     # w8a8 candidate order follows aiter_moe (asm > moe_c > triton). moe_c
     # w8a8 per-token has a known numeric error (cos ~0.01-10); the same
     # error occurs when calling the host op directly.
-    # w4a16/w4a8 are excluded from moe_c: the marlin int4 path shows
-    # long-standing host-side semantic gaps (w4a16: cos ~0 / NaN on 37.5% of
-    # cases; w4a8: cos 0.41-0.69 + astronomic need_atol even with the Char
-    # container fix, and the host aiter_moe_shfl_weight path fails the same
-    # way). Host defects belong in a host change request, not router
-    # workarounds, so both families abstain at match level and are served by
-    # triton (w4a16 group32 has_zp cos 1.0; w4a8 channelwise cos 0.9998).
-    # Re-admission = re-add the kind here once the host fix lands.
+    # W4A16 remains excluded due to numeric issues. W4A8 requires fp32 S/16
+    # scales, arch-specific repack, and an int8 byte view for the C++ float*/int8_t* ABI.
+    # Verified on gfx938 only; gfx928/gfx92a/gfx936 and gfx946 (including
+    # MOE_C_PREFILL_BM256=1 with M>512) follow config tables and are untested
+    # (prepare with backend="triton" to bypass moe_c).
+    if problem.quant_kind == "w4a8":
+        return (problem.q_dtype_a == "int8" and problem.block_shape is None
+                and not problem.has_zp)
     # wfp4a16/wfp4a8 are moe_c-exclusive: fp4 weights have no boltops
     # path, and the e8m0 scale contract is consumed by the host directly.
     # moe_c 的权重必须是 marlin 布局（准备函数给出），执行层不再现场重排。
@@ -779,7 +788,7 @@ _LAYOUT_BACKEND_BINDING = {
 }
 
 # 只接 raw 的家族：绑定到 marlin 时对这些家族无效（它们本来也不该出现 marlin）
-_RAW_ONLY_KINDS = ("w4a16", "w4a8", "wfp4a16", "none")
+_RAW_ONLY_KINDS = ("w4a16", "wfp4a16", "none")
 
 
 def _layout_directly_usable(problem: FusedMoeProblem, backend: str, params) -> bool:
@@ -1020,6 +1029,9 @@ def _supported_order(problem: FusedMoeProblem) -> tuple:
     # a8w4 (fp8 activation + int4 weight) has no backend on either interface.
     if problem.quant_kind == "a8w4":
         raise NotImplementedError(_INT4_UNSUPPORTED_MSG)
+    if problem.quant_kind == "w4a8" and problem.has_zp:
+        raise NotImplementedError(
+            "fused_moe: W4A8 supports symmetric channelwise weights without zero points")
     if problem.doweight_stage1:
         raise NotImplementedError(
             "fused_moe: doweight_stage1=True is not supported because the "
@@ -1282,8 +1294,20 @@ def decide_layout(problem: FusedMoeProblem, backend="auto",
             f"is_ep={problem.is_ep} doweight_stage1={problem.doweight_stage1} "
             f"splitk={problem.splitk}")
 
-    # 不需要权重重排的家族
-    if kind in ("w4a16", "w4a8"):
+    # W4A8 may bind to moe_c's prepared layout or keep raw Triton weights.
+    if kind == "w4a8":
+        if backend not in ("auto", "moe_c", "triton"):
+            raise ValueError(f"decide_layout: {backend} cannot serve {kind}")
+        if backend in ("auto", "moe_c") and _moe_c_usable(problem, MARLIN_LAYOUT)[0]:
+            return LayoutDecision(MARLIN_LAYOUT, "moe_c",
+                                  "W4A8 moe_c config exists; prepare weights and fp32 S/16 scales",
+                                  original_k=orig_k, feasible=feasible)
+        if backend == "moe_c":
+            raise ValueError("decide_layout: backend=moe_c but no W4A8 moe_c config for this shape")
+        return LayoutDecision(RAW_LAYOUT, "triton", "W4A8 raw Triton path",
+                              original_k=orig_k, feasible=feasible)
+
+    if kind == "w4a16":
         if backend not in ("auto", "asm", "triton"):
             raise ValueError(f"decide_layout: {backend} cannot serve {kind}")
         family = None

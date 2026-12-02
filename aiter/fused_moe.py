@@ -303,7 +303,7 @@ def _normalize_problem(
             model_dim = None  # 权重形状兜底（packed_mul 计算之后补）
         else:
             model_dim = hidden_states.shape[1]
-    if w1.dtype == torch.uint8 and weight_layout == "marlin" and _marlin_w8a16_geom:
+    if w1.dtype == torch.uint8 and weight_layout == "marlin" and quant_kind == "w8a16":
         packed_mul = 1  # marlin w8a16 uint8 view only reorders; element count
                         # and shapes are unchanged
     elif w1.dtype == torch.uint8:
