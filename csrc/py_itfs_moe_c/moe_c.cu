@@ -328,13 +328,18 @@ static void moe_marlin_w8a8_dispatch_gemm_stages(
         tensorwise_scale,
         real_size_k);
 
-    if constexpr (std::is_same_v<ElemT, int8_t>) {
-      if ((mode / 100000) % 10 == 3) {
-        auto it = kernel_maps_gemm1_wasp<OutT>.find(mode);
-        TORCH_CHECK(it != kernel_maps_gemm1_wasp<OutT>.end(), "invalid W8A8 WASP mode: ", mode);
-        it->second(params_in);
-        return;
-      }
+    if ((mode / 100000) % 10 == 3) {
+      auto& kernels = []() -> auto& {
+        if constexpr (std::is_same_v<ElemT, at::Float8_e4m3fn>) {
+          return kernel_maps_gemm1_wasp_fp8<OutT>;
+        } else {
+          return kernel_maps_gemm1_wasp<OutT>;
+        }
+      }();
+      auto it = kernels.find(mode);
+      TORCH_CHECK(it != kernels.end(), "invalid W8A8 WASP mode: ", mode);
+      it->second(params_in);
+      return;
     }
     if (is_decode) {
       if constexpr (std::is_same_v<ElemT, at::Float8_e4m3fn>) {
@@ -400,13 +405,18 @@ static void moe_marlin_w8a8_dispatch_gemm_stages(
         tensorwise_scale,
         real_size_k);
 
-    if constexpr (std::is_same_v<ElemT, int8_t>) {
-      if ((mode / 100000) % 10 == 3) {
-        auto it = kernel_maps_gemm2_wasp<OutT>.find(mode);
-        TORCH_CHECK(it != kernel_maps_gemm2_wasp<OutT>.end(), "invalid W8A8 WASP mode: ", mode);
-        it->second(params_in);
-        return;
-      }
+    if ((mode / 100000) % 10 == 3) {
+      auto& kernels = []() -> auto& {
+        if constexpr (std::is_same_v<ElemT, at::Float8_e4m3fn>) {
+          return kernel_maps_gemm2_wasp_fp8<OutT>;
+        } else {
+          return kernel_maps_gemm2_wasp<OutT>;
+        }
+      }();
+      auto it = kernels.find(mode);
+      TORCH_CHECK(it != kernels.end(), "invalid W8A8 WASP mode: ", mode);
+      it->second(params_in);
+      return;
     }
     if (is_decode) {
       if constexpr (std::is_same_v<ElemT, at::Float8_e4m3fn>) {
