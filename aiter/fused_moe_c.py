@@ -20,6 +20,7 @@ from aiter.test_common import  perftest
 import aiter
 from aiter import dtypes
 from aiter import moe_c_moe_sum, moe_c_silu_and_mul,moe_c_moe_sum_opt_v2, per_token_quant_hip,moe_c_situ_glu
+from aiter.ops.moe_c_op import moe_c_silu_and_mul_quant_fp8
 from aiter.ops.quant import dynamic_per_token_scaled_quant
 from aiter.jit.utils.torch_guard import torch_compile_guard
 from aiter.ops.triton.fused_moe import triton_moe_sum
@@ -2870,8 +2871,12 @@ def invoke_fused_moe_kernel_marlin(A: torch.Tensor,
 
 def _mode_tiles(quant, stage, routing, family, bm, profile):
     up = stage == 1
-    if quant == "int8_w8a8" and family == 3:
-        assert routing in (0, 1) and bm in (128, 256) and profile in (101, 102)
+    if quant in ("fp8_w8a8", "int8_w8a8") and family == 3:
+        assert routing in (0, 1)
+        if quant == "fp8_w8a8" and bm == 64:
+            assert profile == 101
+        else:
+            assert bm in (128, 256) and profile in (101, 102)
         return 256
     if quant == "int8_w4a8":
         assert routing == 1 and bm in (16, 32, 48, 64)
@@ -2948,7 +2953,7 @@ def validate_channelwise_reduce_k(quant, mode, reduce_k, is_bottom, out_n=None):
                              if family == 0 else
                              (192,) if family == 3 else
                              (128, 192, 256, 384, 512, 640, 768, 1024, 1536, 2048, 3072))
-    elif quant == "int8_w8a8" and family == 3:
+    elif quant in ("fp8_w8a8", "int8_w8a8") and family == 3:
         pass  # WASP accepts reduction K aligned to BK=128.
     elif family == 0:
         if up:
@@ -4517,6 +4522,17 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
         and gemm1_alpha is None
         and activation in ("silu", "swiglustep")
     )
+    use_fp8_channelwise = use_fp8_w8a8 and block_shape is None
+    use_fused_silu_quant_fp8 = (
+        use_fp8_channelwise
+        and compute_dtype == torch.bfloat16
+        and expert_map is None
+        and a2_scale is None
+        and activation == "silu"
+        and is_gated
+        and gemm1_alpha is None
+        and gemm1_limit is None
+    )
     if activation == "swiglustep":
         fused_silu_clamp_mode = 2
         fused_silu_limit = 7.0 if gemm1_limit is None else float(gemm1_limit)
@@ -4526,10 +4542,11 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
     else:
         fused_silu_clamp_mode = 0
         fused_silu_limit = None
-    if use_fused_silu_quant_int8:
+    if use_fused_silu_quant_int8 or use_fused_silu_quant_fp8:
+        quant_dtype = torch.int8 if use_fused_silu_quant_int8 else torch.float8_e4m3fn
         intermediate_cache2 = torch.empty((M * top_k_num, N // 2),
                                           device=hidden_states.device,
-                                          dtype=torch.int8)
+                                          dtype=quant_dtype)
         fused_a2_scale = torch.empty((M * top_k_num, 1),
                                      device=hidden_states.device,
                                      dtype=torch.float32)
@@ -4768,6 +4785,11 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
 
         if fuse_silu:
             pass  # GEMM1 wrote the activated intermediate directly.
+        elif use_fused_silu_quant_fp8:
+            moe_c_silu_and_mul_quant_fp8(
+                intermediate_cache2, fused_a2_scale, intermediate_cache1.view(-1, N)
+            )
+            curr_a2_scale = fused_a2_scale
         elif use_fused_silu_quant_int8:
             if expert_mask is not None and not use_moe_align_sorting:
                 silu_and_mul_quant_int8(
@@ -4863,36 +4885,23 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                                 selected_m_key=config.get("selected_m_key") ,
                                 block_shape=block_shape,
                                 real_size_k=None)
-        mode_use_triton_moe_sum = out_hidden_states.dtype == torch.float16 or  \
-                                  out_hidden_states.dtype == torch.bfloat16 or \
-                                  out_hidden_states.dtype == torch.float32
-
-        mode_use_triton_moe_sum = True
-
+        chunk_output = out_hidden_states[begin_chunk_idx:end_chunk_idx]
         if top_k_num == 1 and expert_mask is None:
             moe_out = intermediate_cache3[:, 0, :out_hidden_states.shape[1]]
-            out_hidden_states[begin_chunk_idx:end_chunk_idx].copy_(moe_out)
+            chunk_output.copy_(moe_out)
             if routed_scaling_factor != 1.0:
-                out_hidden_states[begin_chunk_idx:end_chunk_idx].mul_(routed_scaling_factor)
-        elif mode_use_triton_moe_sum:
-            if expert_mask is not None:
-                triton_moe_sum(
-                    intermediate_cache3.view(*intermediate_cache3.shape),
-                    out_hidden_states[begin_chunk_idx:end_chunk_idx],
-                    routed_scaling_factor,
-                    topk_ids=curr_topk_ids.contiguous(),
-                    num_experts=global_num_experts,
-                    expert_mask=expert_mask,
-                )
-            else:
-                triton_moe_sum(
-                    intermediate_cache3.view(*intermediate_cache3.shape),
-                    out_hidden_states[begin_chunk_idx:end_chunk_idx],
-                    routed_scaling_factor,
-                )
+                chunk_output.mul_(routed_scaling_factor)
+        elif expert_mask is not None:
+            triton_moe_sum(
+                intermediate_cache3,
+                chunk_output,
+                routed_scaling_factor,
+                topk_ids=curr_topk_ids.contiguous(),
+                num_experts=global_num_experts,
+                expert_mask=expert_mask,
+            )
         else:
-            moe_c_moe_sum_opt_v2(intermediate_cache3.view(*intermediate_cache3.shape),
-                        out_hidden_states[begin_chunk_idx:end_chunk_idx],routed_scaling_factor)
+            triton_moe_sum(intermediate_cache3, chunk_output, routed_scaling_factor)
 
 
 

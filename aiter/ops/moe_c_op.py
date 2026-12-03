@@ -619,6 +619,16 @@ def moe_c_silu_and_mul(
     pass
 
 
+@compile_ops("module_moe_c_silu")
+def moe_c_silu_and_mul_quant_fp8(
+    out_fp8: torch.Tensor,
+    out_scale: torch.Tensor,
+    input: torch.Tensor,
+) -> None:
+    """Apply gated SiLU and dynamically quantize each row to FP8 E4M3FN."""
+    pass
+
+
 @compile_ops("module_moe_c_activation")
 def moe_c_gelu_and_mul(
     out: torch.Tensor,
