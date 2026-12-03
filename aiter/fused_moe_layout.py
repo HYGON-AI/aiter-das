@@ -186,7 +186,7 @@ class PreparedMoe:
     """Read-only result of ``fused_moe_prepare_weights`` (weights excluded).
 
     ``layout`` is the only effective layout source and cannot be reassigned.
-    Scales are the processed versions: raw unchanged, marlin passthrough, asm
+    Scales are the processed versions: raw unchanged, marlin passthrough except W4A8 fp32 S/16 conversion, asm
     ``w2_scale`` padded to ``padded_k``, per_Tensor expanded to per_channel.
     Holds weakrefs to the weights only, to detect whether the runtime pair is
     still the prepared one; no device memory is kept.
@@ -428,7 +428,7 @@ def _build_problem(w1, w2, quant_type, dtype, topk, activation, expert_mask,
 
 # marlin 布局下 fused_moe 路由可达的家族（其余家族决策恒为 raw，见
 # fused_moe_router.decide_layout / _moe_c_usable）。
-_MARLIN_KINDS = ("w8a8", "w8a8_block", "w8a16", "wfp4a8")
+_MARLIN_KINDS = ("w8a8", "w8a8_block", "w8a16", "w4a8", "wfp4a8")
 
 
 def _prepare_shuffle(w1, w2, scale1, scale2, *, layout, quant_kind,
@@ -439,11 +439,11 @@ def _prepare_shuffle(w1, w2, scale1, scale2, *, layout, quant_kind,
 
       * ``asm_shuffle``：none / w8a8 / w8a8_block —— asm b8 两段重排；有
         ``padded_k`` 时先补零，``w2_scale`` 第 1 维同步补零；
-      * ``marlin``：w8a8（int8 / fp8，不补 K）、w8a16、wfp4a8；缩放系数
-        原样透传（w4a16 / wfp4a16 决策恒为 raw，其缩放系数重排分支不可达）；
+      * ``marlin``：w8a8（int8 / fp8，不补 K）、w8a16、w4a8、wfp4a8；缩放系数
+        w4a8 转换为 fp32 并除以 16，其余原样透传（w4a16 / wfp4a16 决策恒为 raw，其缩放系数重排分支不可达）；
       * ``raw``：权重与缩放系数原样返回。
 
-    w4a16 / w4a8 / wfp4a16 的 marlin 分支、w16a16 的 marlin 分支在
+    w4a16 / wfp4a16 的 marlin 分支、w16a16 的 marlin 分支在
     fused_moe 侧不可达，出现即报错（宁可响亮失败，不静默算错）。
 
     一律通过 ``_shuffle.fn`` 取用底层重排函数，便于测试统计前向重排次数。
@@ -485,6 +485,34 @@ def _prepare_shuffle(w1, w2, scale1, scale2, *, layout, quant_kind,
                if w1 is not None else None)
         w2p = (_shuffle.w8a16_marlin_weight_2(w2).contiguous()
                if w2 is not None else None)
+        return w1p, w2p, scale1, scale2
+
+    if quant_kind == "w4a8":
+        from aiter.jit.utils.chip_info import get_gfx
+
+        arch = get_gfx().split(";")[0].split(":")[0]
+        fn = (_shuffle.wint4a8_gfx946_repack_shuffle if arch == "gfx946"
+              else _shuffle.w4a8_moe_repack_shuffle)
+
+        def _w4(weight, scale, name):
+            if weight is None:
+                return None, scale
+            if (weight.ndim != 3 or weight.dtype != torch.uint8
+                    or weight.shape[1] % 32 or weight.shape[2] % 32):
+                raise ValueError(
+                    "fused_moe prepare: W4A8 packed weight must be uint8 "
+                    "[E, rows, bytes] with rows and bytes divisible by 32")
+            expected = (weight.shape[0], weight.shape[1], 1)
+            if scale is None or tuple(scale.shape) != expected or not scale.is_floating_point():
+                raise ValueError(
+                    f"fused_moe prepare: W4A8 {name} must be floating point with shape {expected}")
+            # Packers mutate inputs; clone to preserve raw weights for Triton and cache reuse.
+            packed = fn(weight.clone(memory_format=torch.contiguous_format)).contiguous()
+            # INT4 decode shifts nibbles by <<4 before INT8 dot product; moe_c expects S/16.
+            return packed, (scale.to(dtype=torch.float32) / 16.0).contiguous()
+
+        w1p, scale1 = _w4(w1, scale1, "w1_scale")
+        w2p, scale2 = _w4(w2, scale2, "w2_scale")
         return w1p, w2p, scale1, scale2
 
     if quant_kind == "wfp4a8":
@@ -596,7 +624,7 @@ def fused_moe_prepare_weights(
 
     Returns ``(w1p, w2p, prepared)``. ``prepared`` is the read-only
     ``PreparedMoe``: effective layout, processed scales (raw unchanged, marlin
-    passthrough, asm ``w2_scale`` padded to ``padded_k``, per_Tensor expanded to
+    passthrough except W4A8 fp32 S/16 conversion, asm ``w2_scale`` padded to ``padded_k``, per_Tensor expanded to
     per_channel), prepare-time signature, decision details, arch and CU count.
     Forward must pass ``prepared=prepared`` and use ``prepared.w1_scale`` /
     ``prepared.w2_scale``.

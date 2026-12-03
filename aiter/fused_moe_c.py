@@ -2551,6 +2551,11 @@ def invoke_fused_moe_kernel_marlin(A: torch.Tensor,
                             selected_m_key:int,
                             block_shape: Optional[List[int]] = None,
                             real_size_k: Optional[int] = None) -> None:
+    if use_int8_w4a8:
+        if B.dtype != torch.int8:
+            raise TypeError("moe_c W4A8 packed weights require an INT8 byte view")
+        if B_scale is None or B_scale.dtype != torch.float32:
+            raise TypeError("moe_c W4A8 requires fp32 weight scales (public scale / 16); use .float(), not .view()")
     find_best = os.getenv("WHICH_TO_TEST")
     assert topk_weights.stride(1) == 1
     assert sorted_token_ids.stride(0) == 1
@@ -4396,6 +4401,17 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                     fp8_w8a8_config: Optional[List[int]] = None):
 
     activation, is_gated = _normalize_activation_and_gate(activation, is_gated)
+    if activation == "situ" and not is_gated:
+        raise ValueError("moe_c marlin: situ requires gated weights")
+    if use_int8_w4a8:
+        for name, weight in (("w1", w1), ("w2", w2)):
+            if weight.dtype != torch.int8 or not weight.is_contiguous():
+                raise TypeError(
+                    f"moe_c W4A8 {name} requires a contiguous INT8 byte view")
+        for name, scale in (("w1_scale", w1_scale), ("w2_scale", w2_scale)):
+            if scale is None or scale.dtype != torch.float32:
+                raise TypeError(
+                    f"moe_c W4A8 {name} requires fp32 weight scales (public scale / 16)")
 
     prequantized_input = _is_prequantized_activation(
         hidden_states.dtype, a1_scale)
@@ -4534,7 +4550,7 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
                                      device=hidden_states.device,
                                      dtype=torch.float32)
     else:
-        intermediate_cache2 = torch.empty((M * top_k_num, N // 2),
+        intermediate_cache2 = torch.empty((M * top_k_num, N // 2 if is_gated else N),
                                           device=hidden_states.device,
                                           dtype=compute_dtype)
         fused_a2_scale = None

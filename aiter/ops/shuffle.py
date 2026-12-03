@@ -238,6 +238,33 @@ def w4a8_moe_repack_shuffle(weight: torch.Tensor) -> torch.Tensor:
     return weight
 
 
+def wint4a8_gfx946_repack_shuffle(weight: torch.Tensor) -> torch.Tensor:
+    """Gfx946 WINT4 layout: K128 blocks, permuted N32 rows, adjacent K nibbles.
+
+    Input is ordinary high-nibble-first [E,N,K/2]. This is weight preparation,
+    not an additional conversion inside the GEMM dispatch. K64 tails occupy
+    a final compact block; each such row has 32 rather than 64 bytes.
+    """
+    if weight.ndim != 3 or weight.element_size() != 1:
+        raise ValueError("expected byte weight [E,N,K/2]")
+    e,n,kbytes=weight.shape
+    if n%32 or kbytes%32:
+        raise ValueError("gfx946 WINT4 shuffle requires N32 and K64 alignment")
+    bits=weight.view(torch.uint8)
+    codes=torch.stack((bits>>4,bits&15),dim=-1).flatten(-2)
+    packed=codes[...,::2] | (codes[...,1::2]<<4)
+    physical=torch.arange(n,device=weight.device)
+    local=physical%32
+    logical=(physical//32)*32+((local>>1)&3)*8+(local>>3)*2+(local&1)
+    packed=packed.index_select(1,logical)
+    blocks=[]
+    for start in range(0,kbytes,64):
+        blocks.append(packed[:,:,start:start+64].contiguous().flatten(1))
+    shuffled=torch.cat(blocks,dim=1).view_as(bits)
+    weight.copy_(shuffled.view(weight.dtype))
+    return weight
+
+
 def wfp4a8_moe_layout_shuffle(wfp4a8_w, n_tile=None):
     full_wfp4a8_w = wfp4a8_w
     full_wfp4a8_w = full_wfp4a8_w.T

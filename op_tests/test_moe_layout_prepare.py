@@ -276,7 +276,8 @@ check("cache miss: changed params re-prepare from the originals without error",
 names = ("asm_shuffle_weight_b8", "moe_layout_shuffle_gemm2",
          "w8a16_marlin_weight_1", "w8a16_marlin_weight_2",
          "w4a16_marlin_weight_1", "w4a16_marlin_weight_2",
-         "w4a8_moe_repack_shuffle", "wfp4a8_moe_layout_shuffle")
+         "w4a8_moe_repack_shuffle", "wint4a8_gfx946_repack_shuffle",
+         "wfp4a8_moe_layout_shuffle")
 counts = {n: 0 for n in names}
 orig = {n: getattr(SH, n) for n in names}
 
@@ -578,7 +579,7 @@ parity("asm_shuffle/w8a8 padded", w1aq, w2aq, kind="w8a8",
        layout="asm_shuffle", moe_quant=MoeQuantType.W8A8,
        sol_type=MoeSolutionType.ASM, padded_k=7168, cfg={"PADDED_K": 7168})
 
-# marlin：w8a8 / w8a16 / wfp4a8（w4a16、w4a8、wfp4a16 在 fused_moe 侧不可达）
+# marlin：w8a8 / w8a16 / w4a8 / wfp4a8（w4a16、wfp4a16 在 fused_moe 侧不可达）
 w1m = torch.randint(-127, 128, (2, 256, 2048), dtype=torch.int8)
 w2m = torch.randint(-127, 128, (2, 2048, 128), dtype=torch.int8)
 parity("marlin/w8a8", w1m, w2m, kind="w8a8", layout="marlin",
@@ -595,7 +596,7 @@ parity("marlin/wfp4a8", w1fp4, w2fp4, kind="wfp4a8", layout="marlin",
        block_shape=(0, 32))
 
 # 不可达家族必须响亮失败，不静默算错
-for bad in ("w4a16", "w4a8", "wfp4a16", "none"):
+for bad in ("w4a16", "wfp4a16", "none"):
     try:
         _prepare_shuffle(w1m.clone(), w2m.clone(), None, None, layout="marlin",
                          quant_kind=bad)
@@ -611,6 +612,58 @@ try:
 except ValueError as exc:
     check("marlin with padded_k raises", "补 K" in str(exc),
           f"msg={str(exc)[:80]}")
+
+def test_w4a8_prepare_contract():
+    from unittest.mock import patch
+
+    for arch, packer in (("gfx938", SH.w4a8_moe_repack_shuffle),
+                         ("gfx946", SH.wint4a8_gfx946_repack_shuffle)):
+        with patch("aiter.jit.utils.chip_info.get_gfx", return_value=arch):
+            for scale_dtype in (torch.float32, torch.bfloat16, torch.float16):
+                first = torch.randint(0, 256, (2, 256, 128), dtype=torch.uint8)
+                second = torch.randint(0, 256, (2, 256, 64), dtype=torch.uint8)
+                before = (first.clone(), second.clone())
+                scales = [torch.rand((2, 256, 2)).to(scale_dtype)[..., ::2]
+                          for _ in range(2)]
+                actual = _prepare_shuffle(first, second, *scales,
+                                          layout="marlin", quant_kind="w4a8")
+                expected = (packer(first.clone()), packer(second.clone()))
+                tag = f"marlin/w4a8 {arch} {scale_dtype}"
+                check(tag + " packer parity", all(torch.equal(a, b)
+                      for a, b in zip(actual[:2], expected)))
+                check(tag + " raw unchanged", torch.equal(first, before[0])
+                      and torch.equal(second, before[1]))
+                check(tag + " fp32 S/16 contiguous", all(
+                    result.dtype == torch.float32 and result.is_contiguous()
+                    and torch.equal(result, original.float() / 16)
+                    for result, original in zip(actual[2:], scales)))
+
+            def prepare(a, b, sa, sb):
+                return _prepare_shuffle(a, b, sa, sb, layout="marlin",
+                                        quant_kind="w4a8")
+
+            valid = torch.zeros((2, 64, 96), dtype=torch.uint8)
+            scale = torch.ones((2, 64, 1), dtype=DT)
+            check(f"{arch} N32/K64 alignment without N256 requirement",
+                  prepare(valid, valid.clone(), scale, scale)[0].shape == valid.shape)
+            invalid = ((valid[0], valid, scale, scale),
+                       (valid.to(torch.int8), valid, scale, scale),
+                       (torch.zeros((2, 63, 96), dtype=torch.uint8), valid, scale, scale),
+                       (valid, torch.zeros((2, 64, 95), dtype=torch.uint8), scale, scale),
+                       (valid, valid, None, scale),
+                       (valid, valid, scale.to(torch.int32), scale),
+                       (valid, valid, scale, scale[..., :0]))
+            for index, args in enumerate(invalid):
+                try:
+                    prepare(*args)
+                except ValueError:
+                    check(f"{arch} invalid W4A8 prepare {index} rejected", True)
+                else:
+                    check(f"{arch} invalid W4A8 prepare {index} rejected", False)
+
+
+test_w4a8_prepare_contract()
+
 
 print("MOE_LAYOUT_PREPARE_" + ("PASS" if not FAILS else f"FAIL {FAILS}"))
 raise SystemExit(0 if not FAILS else 1)

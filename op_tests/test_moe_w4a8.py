@@ -17,7 +17,7 @@ BLOCK_SIZE_M_CK = 16
 torch.set_printoptions(profile="full")  # 完整打印
 
 
-@perftest(num_warmup=1, num_iters=2)
+@perftest(num_warmup=1, num_iters=2, testGraph=False)
 def torch_moe_test(
     hidden_states,
     w1,
@@ -186,9 +186,9 @@ def test_fused_moe_wn16(m: int,
 
     torch_triton_output, avg_torch = torch_moe_test(input, w1_ref, w2_ref, topk_weights, topk_ids)
 
-    # w4a8 channelwise released via triton: real verdict (no zp; boltops w4a8
-    # kernel asserts B_zp is None).
-    # 加载期一次性准备（w4a8 决策为 raw，不重排）
+    # W4A8 channelwise supports moe_c when its dtype/shape config matches;
+    # otherwise preparation keeps the raw Triton layout. Both require no zp.
+    # 加载期一次性准备；moe_c 使用重排权重和 fp32 S/16 scale。
     w1_prep, w2_prep, prepared = fused_moe_prepare_weights(
         w1_qweight, w2_qweight, quant_type=QuantType.per_Token,
         w1_scale=w1_scales, w2_scale=w2_scales, dtype=dtype,
