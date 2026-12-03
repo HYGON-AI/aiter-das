@@ -202,6 +202,14 @@ namespace py = pybind11;
             py::arg("sorted_token_ids"),                                               \
             py::arg("experts_ids"),                                                    \
             py::arg("num_tokens_post_pad"));                                           \
+      m.def("moe_c_moe_align_block_size_ck_packed",                                    \
+            &moe_c_align_moe_align_block_size_ck_packed,                               \
+            py::arg("topk_ids"),                                                       \
+            py::arg("num_experts"),                                                    \
+            py::arg("block_size"),                                                     \
+            py::arg("sorted_token_ids"),                                               \
+            py::arg("experts_ids"),                                                    \
+            py::arg("num_tokens_post_pad"));                                           \
       m.def("moe_c_sgl_moe_align_block_size",                                          \
             &moe_c_align_sgl_moe_align_block_size,                                      \
             py::arg("topk_ids"),                                                       \

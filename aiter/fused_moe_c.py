@@ -541,7 +541,29 @@ def moe_align_block_size_w16a16_ck(
     expert_map: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     device = topk_ids.device
-    _, topk = topk_ids.shape
+    num_tokens, topk = topk_ids.shape
+    if expert_map is None and num_tokens <= 512:
+        from aiter.ops.moe_c_op import moe_c_moe_align_block_size_ck_packed
+        route_count = topk_ids.numel()
+        max_blocks = min(
+            route_count,
+            triton.cdiv(route_count + num_experts * (block_size - 1), block_size),
+        )
+        sorted_ids = torch.empty((max_blocks * block_size,), dtype=dtypes.i32, device=device)
+        sorted_expert_ids = torch.empty((max_blocks,), dtype=dtypes.i32, device=device)
+        num_valid_ids = torch.empty((1,), dtype=dtypes.i32, device=device)
+        if topk_ids.dtype != dtypes.i32:
+            topk_ids = topk_ids.to(dtypes.i32)
+        moe_c_moe_align_block_size_ck_packed(
+            topk_ids.contiguous(),
+            num_experts,
+            block_size,
+            sorted_ids,
+            sorted_expert_ids,
+            num_valid_ids,
+        )
+        return sorted_ids, sorted_expert_ids, num_valid_ids
+
     max_num_tokens_padded = topk_ids.numel() + num_experts * block_size - topk
     max_num_m_blocks = triton.cdiv(max_num_tokens_padded, block_size)
     sorted_ids = torch.empty((max_num_tokens_padded,), dtype=dtypes.i32, device=device)
@@ -4667,6 +4689,13 @@ def fused_experts_impl_marlin(hidden_states: torch.Tensor,
         use_moe_align_sorting = _moe_c_config_uses_moe_align(config, use_fp8_w8a8)
         if use_w16a16:
             assert config2 is not None
+            _W16A16_FUSED_SILU_FALLBACK = {320: 304, 321: 305}
+            cfg1_mode = int(config["MODE"])
+            if cfg1_mode in _W16A16_FUSED_SILU_FALLBACK:
+                fuse_silu = (activation == "silu" and is_gated
+                             and gemm1_alpha is None and gemm1_limit is None)
+                if not fuse_silu:
+                    config = dict(config, MODE=_W16A16_FUSED_SILU_FALLBACK[cfg1_mode])
             block_size_m1 = int(BM if find_best else config["BLOCK_SIZE_M"])
             block_size_m2 = int(BM if find_best else config2["BLOCK_SIZE_M"])
             assert block_size_m1 >= block_size_m2

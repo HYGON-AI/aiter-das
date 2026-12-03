@@ -759,6 +759,17 @@ def moe_c_moe_align_block_size(
     pass
 
 @compile_ops("module_moe_c_align")
+def moe_c_moe_align_block_size_ck_packed(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    block_size: int,
+    sorted_token_ids: torch.Tensor,
+    experts_ids: torch.Tensor,
+    num_tokens_post_pad: torch.Tensor
+) -> None:
+    pass
+
+@compile_ops("module_moe_c_align")
 def moe_c_sgl_moe_align_block_size(
     topk_ids: torch.Tensor,
     num_experts: int,
