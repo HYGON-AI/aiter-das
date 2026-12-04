@@ -4,6 +4,7 @@
 #include "moe_c_activation.h"
 #include "moe_wna16_utils.h"
 #include "silu_mul_kernels.h"
+#include "silu_mul_quant_fp8.h"
 
 void moe_c_activation_silu_and_mul(torch::Tensor& out,
                                    torch::Tensor& input,
@@ -12,6 +13,12 @@ void moe_c_activation_silu_and_mul(torch::Tensor& out,
                                    std::optional<double> limit) {
   moe_c::silu_and_mul(out, input, static_cast<int>(rows_per_block),
                       static_cast<int>(vec_size), limit);
+}
+
+void moe_c_activation_silu_and_mul_quant_fp8(torch::Tensor& out_fp8,
+                                             torch::Tensor& out_scale,
+                                             torch::Tensor& input) {
+  moe_c::silu_and_mul_quant_fp8(out_fp8, out_scale, input);
 }
 
 void moe_c_activation_gelu_and_mul(torch::Tensor& out,

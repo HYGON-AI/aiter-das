@@ -14,6 +14,10 @@ void moe_c_activation_silu_and_mul(torch::Tensor& out,
                                    int64_t vec_size,
                                    std::optional<double> limit = std::nullopt);
 
+void moe_c_activation_silu_and_mul_quant_fp8(torch::Tensor& out_fp8,
+                                             torch::Tensor& out_scale,
+                                             torch::Tensor& input);
+
 void moe_c_activation_gelu_and_mul(torch::Tensor& out,
                                    torch::Tensor& input,
                                    int64_t rows_per_block,

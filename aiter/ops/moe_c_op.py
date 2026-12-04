@@ -619,6 +619,16 @@ def moe_c_silu_and_mul(
     pass
 
 
+@compile_ops("module_moe_c_silu")
+def moe_c_silu_and_mul_quant_fp8(
+    out_fp8: torch.Tensor,
+    out_scale: torch.Tensor,
+    input: torch.Tensor,
+) -> None:
+    """Apply gated SiLU and dynamically quantize each row to FP8 E4M3FN."""
+    pass
+
+
 @compile_ops("module_moe_c_activation")
 def moe_c_gelu_and_mul(
     out: torch.Tensor,
@@ -739,6 +749,17 @@ def moe_c_moe_sum_opt_v2(input: torch.Tensor,output: torch.Tensor,
 
 @compile_ops("module_moe_c_align")
 def moe_c_moe_align_block_size(
+    topk_ids: torch.Tensor,
+    num_experts: int,
+    block_size: int,
+    sorted_token_ids: torch.Tensor,
+    experts_ids: torch.Tensor,
+    num_tokens_post_pad: torch.Tensor
+) -> None:
+    pass
+
+@compile_ops("module_moe_c_align")
+def moe_c_moe_align_block_size_ck_packed(
     topk_ids: torch.Tensor,
     num_experts: int,
     block_size: int,
