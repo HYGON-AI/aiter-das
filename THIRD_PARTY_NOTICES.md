@@ -40,6 +40,14 @@ modification notices cover the local API, validation and build integration.
 See [the MIT license](LICENSE) and the per-file notices.
 
 
+### Diffusion epilogues, tiled W8A8 MoE, and SDMA all_to_all
+
+The incorporated HIP kernel and Python interface portions carry the MIT license.
+The original source headers identify no individual copyright holder. The Hygon
+modification notices cover the local API, validation and build integration.
+See [the MIT license](LICENSE) and the per-file notices.
+
+
 ### vLLM
 
 The local files `csrc/kernels/activation_kernels.cu` and `csrc/kernels/quant_kernels.cu` declare `Apache-2.0 AND MIT`: Apache terms and vLLM attribution from the earlier AMD redistribution are retained alongside later AMD MIT notices and the project MIT terms for Hygon contributions. The expression records cumulative obligations, not a choice of license. The earlier Apache copy also credits AMD; copyright ownership alone does not divide the file into Apache and MIT portions. These sources are incorporated into compiled AITER extensions and distributed with the kernel sources; this is source incorporation, not merely a runtime dependency on the vLLM package. See [Apache-2.0](LICENSE.Apache-2.0) and [MIT](LICENSE).
