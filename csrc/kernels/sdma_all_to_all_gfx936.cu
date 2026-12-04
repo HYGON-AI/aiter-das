@@ -7,8 +7,8 @@
 
 #include <torch/extension.h>
 #include <ATen/hip/HIPContext.h>
+#include <c10/core/CachingDeviceAllocator.h>
 #include <c10/core/DeviceGuard.h>
-#include <c10/hip/HIPCachingAllocator.h>
 #include <c10/hip/HIPStream.h>
 #include <optional>
 #include <hip/hip_ext.h>
@@ -265,6 +265,8 @@ std::pair<pybind11::bytes, pybind11::bytes> sdma_alloc_local(
     };
 }
 
+void sdma_close_peers();
+
 void sdma_open_peers(
     const std::vector<pybind11::bytes>& arena_handles,
     const std::vector<pybind11::bytes>& flags_handles
@@ -461,16 +463,16 @@ std::pair<torch::Tensor, std::shared_ptr<SdmaWork>> sdma_all_to_allv_launch(
     }
 
     c10::OptionalDeviceGuard guard(input.device());
-    c10::hip::HIPStream caller_hip_stream = c10::hip::getCurrentHIPStream(g_ctx.rank);
-    hipStream_t caller_stream = caller_hip_stream.stream();
-    c10::hip::HIPStream sdma_hip_stream = c10::hip::getStreamFromExternal(g_ctx.sdma_stream, g_ctx.rank);
+    hipStream_t caller_stream = c10::hip::getCurrentHIPStream(g_ctx.rank).stream();
+    c10::Stream sdma_stream = c10::hip::getStreamFromExternal(g_ctx.sdma_stream, g_ctx.rank);
+    auto* allocator = c10::getDeviceAllocator(input.device().type());
 
     // Prevent PyTorch Caching Allocator from recycling input/output storage while SDMA is in flight.
     if (input.nbytes() > 0 && input.storage().data_ptr().get() != nullptr) {
-        c10::hip::HIPCachingAllocator::recordStream(input.storage().data_ptr(), sdma_hip_stream);
+        allocator->recordStream(input.storage().data_ptr(), sdma_stream);
     }
     if (output_opt.has_value() && output_opt->nbytes() > 0 && output_opt->storage().data_ptr().get() != nullptr) {
-        c10::hip::HIPCachingAllocator::recordStream(output_opt->storage().data_ptr(), sdma_hip_stream);
+        allocator->recordStream(output_opt->storage().data_ptr(), sdma_stream);
     }
 
     const uint32_t ev_idx = g_ctx.event_cursor++ & (kEventPoolSize - 1);
