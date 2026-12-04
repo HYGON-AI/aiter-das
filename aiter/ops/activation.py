@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# Modifications include the interleaved SwiGLU7 padded INT8 API.
 from typing import Optional, Tuple
 
 import torch
@@ -29,6 +31,18 @@ def scaled_silu_and_mul(out: Tensor, input: Tensor, scale: Tensor) -> None: ...
 
 @compile_ops("module_activation")
 def gelu_and_mul(out: Tensor, input: Tensor) -> None: ...
+
+
+@compile_ops("module_swiglu7_padded_quant")
+def swiglu7_padded_quant(
+    x: Tensor, inverse: Tensor, q: Tensor, scale: Tensor, valid_cols: int, out_cols: int
+) -> None:
+    """Write padded INT8 SwiGLU7 activations and one FP32 scale per row.
+
+    Takes interleaved BF16 gate/value pairs and one FP32 inverse smoothing
+    scale per output column. See docs/swiglu7_padded_quant.md for the layout.
+    """
+    ...
 
 
 @compile_ops("module_activation_eager")
