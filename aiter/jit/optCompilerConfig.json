@@ -58,6 +58,54 @@
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
+    "module_swiglu7_padded_quant": {
+        "srcs": ["f'{AITER_CSRC_DIR}/kernels/swiglu7_padded_quant.cu'"],
+        "flags_extra_cc": [],
+        "flags_extra_hip": ["'-ffp-contract=off'", "'-fno-gpu-flush-denormals-to-zero'"],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
+    "module_dit_fusions_gfx936": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/dit_fusions_gfx936.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "'-ffp-contract=off'",
+            "'-fno-gpu-flush-denormals-to-zero'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
+    "module_tiled_moe_w8a8_gfx936": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/tiled_moe_w8a8_gfx936.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [
+            "'-ffp-contract=off'",
+            "'-fno-gpu-flush-denormals-to-zero'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
+    "module_sdma_all_to_all_gfx936": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/sdma_all_to_all_gfx936.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
     "module_activation_eager": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/kernels/gelu_and_mul_eager.cu'"
