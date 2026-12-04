@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Modifications Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Tiled INT8 MoE projections for head width 256 and expert width 2560. HIP implementation tuned and validated on gfx936."""
 
 from typing import List

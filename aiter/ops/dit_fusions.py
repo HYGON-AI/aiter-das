@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-# Modifications Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """Diffusion projection, normalization and layout fusions. HIP implementation tuned and validated on gfx936."""
 
 from torch import Tensor

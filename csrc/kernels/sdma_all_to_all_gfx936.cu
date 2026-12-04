@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Modifications Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // Native hardware SDMA 8-GPU variable-length all_to_allv for gfx936.
 // Uses 1 dedicated non-blocking SDMA stream, ring-shifted
 // hipMemcpyPeerAsync (HSA_ENABLE_SDMA=1), 1 single raw hipMalloc IPC receive arena

@@ -1,7 +1,5 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
-# Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-# Modifications include the interleaved SwiGLU7 padded INT8 API.
 from typing import Optional, Tuple
 
 import torch

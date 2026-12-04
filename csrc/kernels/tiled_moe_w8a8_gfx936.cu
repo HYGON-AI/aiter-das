@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Modifications Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include <torch/extension.h>
 #include <ATen/hip/HIPContext.h>
 #include <c10/hip/HIPException.h>
