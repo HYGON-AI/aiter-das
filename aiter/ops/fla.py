@@ -76,6 +76,16 @@ def _ensure_varlen_meta(
 
     if need_chunk_offsets and (chunk_offsets is None or chunk_offsets.numel() == 0):
         chunk_offsets = _prepare_chunk_offsets(cu_seqlens, chunk_size)
+    elif (
+        need_chunk_offsets
+        and chunk_offsets is not None
+        and chunk_offsets.ndim == 1
+        and chunk_offsets.numel() == cu_seqlens.numel()
+    ):
+        # AITER uses N exclusive chunk starts; vLLM may append the total chunk
+        # count as an (N+1)th entry. Drop the trailing entry as a view so caller
+        # metadata stays untouched without copying or GPU-to-CPU sync.
+        chunk_offsets = chunk_offsets[:-1]
 
     return cu_seqlens, chunk_indices, chunk_offsets
 
@@ -97,6 +107,10 @@ def _chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(
     chunk_offsets: Optional[torch.Tensor],
     use_exp2: bool,
     transpose_state_layout: bool,
+    checkpoint_state: Optional[torch.Tensor] = None,
+    checkpoint_offsets: Optional[torch.Tensor] = None,
+    checkpoint_state_indices: Optional[torch.Tensor] = None,
+    null_state_index: int = -1,
 ) -> List[torch.Tensor]:
     ...
 
@@ -235,8 +249,23 @@ def chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(
     use_exp2: bool = False,
     transpose_state_layout: bool = True,
     kernel_cfg: Optional[dict[str, Any]] = None,
+    checkpoint_state: Optional[torch.Tensor] = None,
+    checkpoint_offsets: Optional[torch.Tensor] = None,
+    checkpoint_state_indices: Optional[torch.Tensor] = None,
+    null_state_index: int = -1,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
-    """vLLM-aligned HIP blockdim64 chunked gated delta-rule forward."""
+    """vLLM-aligned HIP blockdim64 chunked gated delta-rule forward.
+
+    Optionally exports one strictly interior, 64-token-aligned FP32 recurrent
+    state checkpoint per sequence directly from the FP32 accumulator registers
+    when ``checkpoint_state`` and ``checkpoint_offsets`` are provided.
+    ``checkpoint_state`` must be FP32 ``[rows, H, V, K]`` with dense inner
+    dimensions and non-overlapping outer row stride. ``checkpoint_offsets`` and
+    optional ``checkpoint_state_indices`` may be int32 or int64; invalid
+    offsets or out-of-range / null (``<= null_state_index`` when indexed) slots
+    leave destinations untouched. Dense row 0 remains valid when
+    ``checkpoint_state_indices`` is omitted.
+    """
     del kernel_cfg
     cu_seqlens, chunk_indices, chunk_offsets = _ensure_varlen_meta(
         cu_seqlens, chunk_size, chunk_indices, chunk_offsets
@@ -257,6 +286,10 @@ def chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(
         chunk_offsets,
         use_exp2,
         transpose_state_layout,
+        checkpoint_state,
+        checkpoint_offsets,
+        checkpoint_state_indices,
+        null_state_index,
     )
     if not save_new_value:
         v_new = None
@@ -551,6 +584,10 @@ def chunk_gated_delta_rule_fwd(
     use_exp2: bool = False,
     transpose_state_layout: bool = True,
     kernel_cfg: Optional[dict[str, Any]] = None,
+    checkpoint_state: Optional[torch.Tensor] = None,
+    checkpoint_offsets: Optional[torch.Tensor] = None,
+    checkpoint_state_indices: Optional[torch.Tensor] = None,
+    null_state_index: int = -1,
 ) -> tuple[torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
     return chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(
         k,
@@ -569,6 +606,10 @@ def chunk_gated_delta_rule_fwd(
         use_exp2,
         transpose_state_layout,
         kernel_cfg,
+        checkpoint_state,
+        checkpoint_offsets,
+        checkpoint_state_indices,
+        null_state_index,
     )
 
 
