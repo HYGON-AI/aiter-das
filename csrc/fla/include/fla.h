@@ -127,6 +127,27 @@ struct Delta_rule_params
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
+// Checkpoint_delta_rule_params
+//
+// Extension of Delta_rule_params for per-sequence FP32 internal checkpoints.
+// Kept as a derived struct so the non-checkpoint kernel ABI and kernarg
+// layout remain unchanged.
+////////////////////////////////////////////////////////////////////////////////////////////////////
+struct Checkpoint_delta_rule_params : Delta_rule_params
+{
+    // checkpoint_state: (checkpoint_rows, H, V, K) FP32, dense in (H, V, K).
+    // checkpoint_stride is the outer row stride in elements (>= H * V * K).
+    float *__restrict__ checkpoint_state;
+    const void *__restrict__ checkpoint_offsets;   // (N,) int32 or int64
+    const void *__restrict__ checkpoint_indices;   // (N,) int32 or int64, or nullptr
+    index_t checkpoint_stride;
+    index_t checkpoint_rows;
+    bool checkpoint_offset_i64;
+    bool checkpoint_index_i64;
+    int null_state_index;                          // -1 or 0 NULL sentinel
+};
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
 // Heavy instance entry points.  Definitions live in the flat
 // csrc/fla/instances/ directory, one TU per (input dtype, state dtype, BV), so
 // each TU emits only its assigned kernel variants.
@@ -168,6 +189,16 @@ void run_chunk_gated_delta_rule_fwd_bf16_state_fp32_bv128(
     Delta_rule_params &params, hipStream_t stream, ExpMode exp_mode);
 void run_chunk_gated_delta_rule_fwd_bf16_state_bf16_bv128(
     Delta_rule_params &params, hipStream_t stream, ExpMode exp_mode);
+
+// FP32 internal checkpoint instances (K=V=128, FP32 state, BV16/BV32).
+void run_chunk_gated_delta_rule_fwd_fp16_state_fp32_bv16_checkpoint(
+    Checkpoint_delta_rule_params &params, hipStream_t stream, ExpMode exp_mode);
+void run_chunk_gated_delta_rule_fwd_fp16_state_fp32_bv32_checkpoint(
+    Checkpoint_delta_rule_params &params, hipStream_t stream, ExpMode exp_mode);
+void run_chunk_gated_delta_rule_fwd_bf16_state_fp32_bv16_checkpoint(
+    Checkpoint_delta_rule_params &params, hipStream_t stream, ExpMode exp_mode);
+void run_chunk_gated_delta_rule_fwd_bf16_state_fp32_bv32_checkpoint(
+    Checkpoint_delta_rule_params &params, hipStream_t stream, ExpMode exp_mode);
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // KktSolveParams
@@ -225,9 +256,13 @@ chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(
     bool const save_new_value,
     std::optional<at::Tensor> const &cu_seqlens,              // (B+1,)
     std::optional<at::Tensor> const &chunk_indices,           // (NT, 2); int32/int64; host NT only
-    std::optional<at::Tensor> const &chunk_offsets,           // (N,) exclusive int64; required when varlen
+    std::optional<at::Tensor> const &chunk_offsets,           // (N,) or (N+1,) exclusive int64; required when varlen
     bool const use_exp2,
-    bool const transpose_state_layout);
+    bool const transpose_state_layout,
+    std::optional<at::Tensor> const &checkpoint_state = std::nullopt,          // (rows, H, V, K) fp32
+    std::optional<at::Tensor> const &checkpoint_offsets = std::nullopt,        // (N,) int32/int64
+    std::optional<at::Tensor> const &checkpoint_state_indices = std::nullopt,  // (N,) int32/int64
+    int const null_state_index = -1);
 
 std::vector<at::Tensor>
 chunk_gated_delta_rule_fwd_sglang_hip_blockdim64(
@@ -325,9 +360,13 @@ chunk_gated_delta_rule_fwd(
     bool const save_new_value,
     std::optional<at::Tensor> const &cu_seqlens,              // (B+1,)
     std::optional<at::Tensor> const &chunk_indices,           // (NT, 2); int32/int64; host NT only
-    std::optional<at::Tensor> const &chunk_offsets,           // (N,) exclusive int64; required when varlen
+    std::optional<at::Tensor> const &chunk_offsets,           // (N,) or (N+1,) exclusive int64; required when varlen
     bool const use_exp2,
-    bool const transpose_state_layout);
+    bool const transpose_state_layout,
+    std::optional<at::Tensor> const &checkpoint_state = std::nullopt,          // (rows, H, V, K) fp32
+    std::optional<at::Tensor> const &checkpoint_offsets = std::nullopt,        // (N,) int32/int64
+    std::optional<at::Tensor> const &checkpoint_state_indices = std::nullopt,  // (N,) int32/int64
+    int const null_state_index = -1);
 
 std::vector<at::Tensor>
 chunk_gated_delta_rule_fwd_sglang(

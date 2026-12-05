@@ -23,7 +23,11 @@ chunk_gated_delta_rule_fwd(
     const std::optional<torch::Tensor>& chunk_indices,
     const std::optional<torch::Tensor>& chunk_offsets,
     bool use_exp2,
-    bool transpose_state_layout)
+    bool transpose_state_layout,
+    const std::optional<torch::Tensor>& checkpoint_state,
+    const std::optional<torch::Tensor>& checkpoint_offsets,
+    const std::optional<torch::Tensor>& checkpoint_state_indices,
+    int null_state_index)
 {
     return ::chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(
         k,
@@ -40,7 +44,11 @@ chunk_gated_delta_rule_fwd(
         chunk_indices,
         chunk_offsets,
         use_exp2,
-        transpose_state_layout);
+        transpose_state_layout,
+        checkpoint_state,
+        checkpoint_offsets,
+        checkpoint_state_indices,
+        null_state_index);
 }
 
 AITER_CPP_TORCH_API std::vector<torch::Tensor>

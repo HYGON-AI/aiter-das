@@ -29,7 +29,11 @@ chunk_gated_delta_rule_fwd(
     const std::optional<torch::Tensor>& chunk_indices = std::nullopt,
     const std::optional<torch::Tensor>& chunk_offsets = std::nullopt,
     bool use_exp2 = false,
-    bool transpose_state_layout = true);
+    bool transpose_state_layout = true,
+    const std::optional<torch::Tensor>& checkpoint_state = std::nullopt,
+    const std::optional<torch::Tensor>& checkpoint_offsets = std::nullopt,
+    const std::optional<torch::Tensor>& checkpoint_state_indices = std::nullopt,
+    int null_state_index = -1);
 
 AITER_CPP_TORCH_API std::vector<torch::Tensor>
 chunk_gated_delta_rule_fwd_sglang(
