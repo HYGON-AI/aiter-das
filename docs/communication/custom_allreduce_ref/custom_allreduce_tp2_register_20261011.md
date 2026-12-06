@@ -11,7 +11,7 @@ FP16/BF16/FP32支持范围不变；Fabric、其他rank/架构、旧算法和注�
 
 与P1本卡输入优化版本进行同机同卡ABBA。每批30个样本，Graph每样本32次调用，
 每个样本先取各rank最大值；表格为两轮中位数的均值，单位μs。RCCL包含clone。
-gfx936：BW200 / UBB BW1000，80 CU；gfx938：BW1100，72 CU。测试使用TP2、单机IPC、RCCL自动拓扑和默认协议；gfx938为共享GPU环境。
+gfx936：80 CU；gfx938：72 CU。测试使用TP2、单机IPC、RCCL自动拓扑和默认协议；gfx938为共享GPU环境。
 完整对照统计与原始样本一起单独归档，不随源码分发。
 
 ## gfx936

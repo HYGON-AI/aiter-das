@@ -14,7 +14,7 @@ Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 ## 环境和启动
 
-使用gfx936（BW200 / UBB BW1000，80 CU）、2张GPU，SGLang `0.5.18+dtk2604.torch2110.2610082135.g7fa772`、
+使用gfx936（80 CU）、2张GPU，SGLang `0.5.18+dtk2604.torch2110.2610082135.g7fa772`、
 Torch `2.11.0+dtk2604.2609291046.ge12687`。27B为dense BF16模型；FP8 E5M2设置用于KV cache，
 所采普通CAR张量仍为BF16。使用以下模型配置，未附加35B历史运行中的量化设置：
 

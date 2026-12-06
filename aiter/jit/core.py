@@ -714,7 +714,7 @@ def clear_build(md_name):
 
 
 def _aicc_available() -> bool:
-    """海光 aicc/dcc 编译器是否可用（flash_kda 等模块依赖其专有内建）。"""
+    """ aicc/dcc 编译器是否可用（flash_kda 等模块依赖其专有内建）。"""
     if shutil.which("aicc"):
         return True
     return os.path.exists("/opt/dtk/bin/aicc")
@@ -1180,7 +1180,7 @@ def compile_ops(
 
                 if d_args.get("require_aicc", False) and not _aicc_available():
                     raise RuntimeError(
-                        f"[aiter] module '{md_name}' 需要海光 aicc 编译器（DTK）。"
+                        f"[aiter] module '{md_name}' 需要 aicc 编译器（DTK）。"
                         f"该模块使用 aicc 专有的 buffer 描述符类型与构造内建，"
                         f"标准 hipcc 不支持这些内建，用 hipcc 编译会失败或产出不可用模块。"
                         f"请安装 DTK 并确保 '/opt/dtk/bin/aicc' 或 PATH 中的 aicc 可用；"

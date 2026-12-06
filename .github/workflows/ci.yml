@@ -29,7 +29,7 @@
 # Stage mapping to GitLab:
 #   quality-gate  -> .github/workflows/quality-gate.yml (separate workflow)
 #   build         -> `build` job (torch 2.11 / 2.13 wheels)
-#   test          -> `test` job (BW1100 + BW1000, torch 2.11 / 2.13)
+#   test          -> `test` job (gfx938 + gfx936, torch 2.11 / 2.13)
 #   publish       -> .github/workflows/publish.yml (push to main)
 
 name: AITER CI
@@ -265,7 +265,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # GitLab runner tags nmz/bw map to the BW1100/BW1000 Runner families.
         # The tag is kept in the optest output directory name, which is what
         # the performance baselines are recorded under.
         include:

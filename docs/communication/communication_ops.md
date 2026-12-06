@@ -361,7 +361,7 @@ EP 接口是专家并行组的 collective 包装，不包含 Mori/DeepEP 的 tok
 
 ### AG/RS 与融合接口专项性能
 
-日期2026-10-09，gfx936（BW200 / UBB BW1000，80 CU）与gfx938（BW1100，72 CU），均使用2张GPU、TP2、PyTorch 2.11.0、HIP 6.3.26113、IPC。每组30个样本全部保留，每个样本取两rank较慢值；†表示CV>10%，不据其中位数承诺稳定收益。HIP测量覆盖FP16/BF16，Iris及组封装覆盖BF16；下表展示代表性结果。这些是代表性输入的接口成本，不是完整模型吞吐；TP4/8性能不由TP2外推。
+日期2026-10-09，gfx936（80 CU）与gfx938（72 CU），均使用2张GPU、TP2、PyTorch 2.11.0、HIP 6.3.26113、IPC。每组30个样本全部保留，每个样本取两rank较慢值；†表示CV>10%，不据其中位数承诺稳定收益。HIP测量覆盖FP16/BF16，Iris及组封装覆盖BF16；下表展示代表性结果。这些是代表性输入的接口成本，不是完整模型吞吐；TP4/8性能不由TP2外推。
 
 下表为BF16、Graph内GPU event时间，每个Graph含16次接口调用。CAR使用copy-in，RMS/FP8保持`use_1stage=False`，由native按形状选择两阶段或split；MXFP4显式一阶段。初始化、编译、预热、参考计算和计时外rank对齐不计入，Python分发/分配不计入Graph重放时间；capture中实际需要的copy和kernel均在计时范围内。
 

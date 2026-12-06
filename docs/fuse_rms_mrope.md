@@ -5,7 +5,7 @@ Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 # fuse_rms_mrope 算子说明与性能报告
 
-本接口把可选残差相加、RMSNorm 与 M-RoPE（多模态旋转位置编码）融合为一次 kernel，对同一批 token 的 Query 与 Key 原地完成预处理，用于多模态模型 prefill / decode 的输入编码阶段，例如分段式 `[t,h,w]=(16,24,24)`（Qwen2.5-VL 风格）或交错式 M-RoPE。**`q` 与 `k` 被原地改写，接口无返回值，也不分配输出。**文末性能报告为 BW1100（gfx938）单实现的绝对耗时测量，采样日期 2026-09-23；按需求省略 original 对照，全文不含加速比，完整数据与适用范围见性能报告章节。
+本接口把可选残差相加、RMSNorm 与 M-RoPE（多模态旋转位置编码）融合为一次 kernel，对同一批 token 的 Query 与 Key 原地完成预处理，用于多模态模型 prefill / decode 的输入编码阶段，例如分段式 `[t,h,w]=(16,24,24)`（Qwen2.5-VL 风格）或交错式 M-RoPE。**`q` 与 `k` 被原地改写，接口无返回值，也不分配输出。**文末性能报告给出该实现在 gfx938 上的绝对耗时，采样日期 2026-09-23；按需求省略 original 对照，全文不含加速比，完整数据与适用范围见性能报告章节。
 
 ## 算子功能
 
@@ -176,7 +176,7 @@ HIP_VISIBLE_DEVICES=0 python op_tests/test_fuse_rms_mrope.py \
 
 按 shape 在三个 kernel 变体间分发：`n_kh==1` 且 `n_qh` 为 2 或 3 的倍数时走 pipeline 变体（warp0 处理 K，其余 warp 处理 Q，Q/K 重叠执行）；`num_tokens<=256` 走 small 变体（先 Q 后 K 顺序处理）；其余走 optimized 变体（Q/K 同循环交错处理）。warp 数（1–4）按 `n_kh` / `n_qh` 的整除性选择，向量化宽度在 `head_size=128` 时为 2、64 时为 1；`n_qh % n_kh == 0` 只是选择宽分发的条件，不满足时走 1-warp 兜底分支，功能与正确性不受影响。未做架构特化分支，公共接口无 kernelId 参数；`csrc/kernels/fuse_rms_mrope.cu` 与 `aiter_meta/csrc/kernels/fuse_rms_mrope.cu` 为相同内容的两份副本。
 
-## 性能报告（BW1100 / gfx938）
+## 性能报告（gfx938）
 
 本节为 AITER 单实现的绝对耗时与有效带宽测量，依据 `op_tests/test_fuse_rms_mrope.py` 的输入构造、参考实现与验收规则扩展而成。**按需求省略 original 对照：全文不设加速比列，PyTorch 参考实现仅用于计时前的正确性验收，不参与计时。**数据采样日期 2026-09-23。本文对应 AITER 源码：接口与 kernel 实现的最近变更为提交 `4189bb2c`（2026-07-30），仓库当前提交 `08b66ee4`（2026-09-21）。
 
@@ -184,7 +184,6 @@ HIP_VISIBLE_DEVICES=0 python op_tests/test_fuse_rms_mrope.py \
 
 | 项目 | gfx938 |
 |---|---|
-| 设备 / 产品型号 | BW1100 |
 | 计算单元（CU）数 | 64 |
 | 测试卡 / 测试日期 | GPU0 / 2026-09-23 |
 | 可见显存 | 147440 MiB |

@@ -5,7 +5,7 @@ Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 # biased_grouped_topk
 
-本文说明海光 AITER 当前工作树的接口和倍率行为：`biased_grouped_topk` 已将形参 `routed_scaling_factor` 传给 `biased_grouped_topk_hip`，专用 HIP 内核也已补齐关闭归一化时的倍率乘法。核对日期为 2026-10-20，基于提交 `c4b8624d9a1b75c9d0ee7beef544c7ab77f2c7d5` 及这两项修改。下文前后组合关系由源码推导，实际浮点结果还受计算精度影响。
+本文说明 AITER 当前工作树的接口和倍率行为：`biased_grouped_topk` 已将形参 `routed_scaling_factor` 传给 `biased_grouped_topk_hip`，专用 HIP 内核也已补齐关闭归一化时的倍率乘法。核对日期为 2026-10-20，基于提交 `c4b8624d9a1b75c9d0ee7beef544c7ab77f2c7d5` 及这两项修改。下文前后组合关系由源码推导，实际浮点结果还受计算精度影响。
 
 ## 1. 接口说明
 

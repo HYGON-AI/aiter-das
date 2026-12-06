@@ -549,9 +549,9 @@ PYTHONPATH=. python op_tests/op_benchmarks/bench_ck_gdn_native.py \
 
 `--hipc-op vllm-update` 把对照换成文档使用的 `vllm_fused_sigmoid_gating_delta_rule_update`，
 `--graph` 切到 GPU Graph 计时（不含 host 开销、固定初态，并强制 `validate_varlen=False`，
-因为 D2H 无法被捕获）。在 BW1100/gfx938（72 CU）上该命令的实测与文档 gfx938 表一致（完整数据见 6.2）。
+因为 D2H 无法被捕获）。在 gfx938（72 CU）上该命令的实测与文档 gfx938 表一致（完整数据见 6.2）。
 
-### 6.2 实测数据（2026-10-07，BW1100 / gfx938，72 CU）
+### 6.2 实测数据（2026-10-07，gfx938，72 CU）
 
 除特别说明外：bfloat16、每序列 1 token、VK state、raw gate 用输入 dtype、
 `a_log`/`beta` fp32、`gate_in_kernel + has_dt_bias`。单位微秒，越小越好。

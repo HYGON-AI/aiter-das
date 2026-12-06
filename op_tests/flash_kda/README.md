@@ -327,9 +327,9 @@ python3 -m op_tests.flash_kda.bench_fwd --shape 1,1,6 --shape 1,1024,96
 
 
 
-## 复测 bw65 性能（完整步骤）
+## 复测 gfx936 性能（完整步骤）
 
-本节给出把性能表 `bw65同口径: ms TP=1采用定长` 与 `同口径加速比 bw65/h20` 两列重新测出来并写回表格的完整流程，命令可直接复制执行。
+本节复测 gfx936 的 TP=1 时延，并按 H20 时延除以 gfx936 时延计算加速比。
 
 ### 0. 复测口径（与性能表一致）
 
@@ -342,14 +342,14 @@ python3 -m op_tests.flash_kda.bench_fwd --shape 1,1,6 --shape 1,1024,96
 | 随机性 | 每个配置重置 `seed=42` |
 | 分组 | 多头长序列 H=96（T=1024…8192）、少头长序列 H=6、少头短序列 T=1 扫 B、多头短序列 T=1 扫 B、变长 5 组 |
 | 状态变体 | `bf16 1/1`、`none 0/0`、`fp32 1/1`、`bf16 1/0`、`fp32 1/0`、`bf16 0/1`、`fp32 0/1` |
-| 判定 | 与表中 `bw1000同口径 ms` 比，长序列/变长 ±10% PASS；T=1 短序列因 launch 开销建议 ±15%~25% |
+| 判定 | 与表中 gfx936 的同口径时延（ms）比较，长序列/变长 ±10% PASS；T=1 短序列因 launch 开销建议 ±15%~25% |
 
 ### 1. 选对环境（关键，否则数值不过）
 
-| 容器 | 运行时 | 数值（`test_fwd`） | 是否可用于复测 |
+| 环境 | 运行时 | 数值（`test_fwd`） | 是否可用于复测 |
 |---|---|---|---|
-| `xuwei01_flashkda_test1_bw65` | py3.10.12 / torch 2.11.0 / HIP 6.3.26113 / DTK 26.04 | **46 passed** | **推荐**，本表数据在此环境产生 |
-| `xuwei01_flashkda_test_bw65` | py3.12 / torch 2.11.0 / HIP 7.2.26365 / DTK 26.10 | 44 failed / 2 passed（`final_state` key 行 64–127 被写成 ~2.5e8） | 不建议；只能用来验证编译/契约，计时不可信 |
+| 采集环境 | py3.10.12 / torch 2.11.0 / HIP 6.3.26113 / DTK 26.04 | **46 passed** | **推荐**，本表数据在此环境产生 |
+| 对照环境 | py3.12 / torch 2.11.0 / HIP 7.2.26365 / DTK 26.10 | 44 failed / 2 passed（`final_state` key 行 64–127 被写成 ~2.5e8） | 不建议；只能用来验证编译/契约，计时不可信 |
 
 两个容器都挂载同一个仓库（宿主 `/public/home/xuwei01` → 容器 `/home/work`），所以**切换容器必须清理 `.so`**，见第 3 步。
 
@@ -361,7 +361,8 @@ hy-smi
 
 # 选卡 3，进容器
 export HIP_VISIBLE_DEVICES=3
-docker exec -it xuwei01_flashkda_test1_bw65 bash
+read -rp "DTK 26.04 容器名: " KDA_CONTAINER
+docker exec -it "$KDA_CONTAINER" bash
 ```
 
 容器内 `torch.cuda.get_device_properties(0)` 对应物理 3 号卡。
@@ -450,12 +451,13 @@ python op_tests/flash_kda/bench_fwd.py --shape 1,8192,96 --shape 1,1024,6
 
 ### 8. 与性能表比对
 
-先把官方表的 `bw1000` 列转成 expected CSV（需要 `openpyxl`，缺失时 `pip install openpyxl`）：
+先把原始性能表中的 gfx936 参考时延转成 expected CSV（需要 `openpyxl`，缺失时 `pip install openpyxl`）：
 
 ```bash
 cd /home/work/aiter
+read -rp "原始性能表的完整路径: " KDA_REFERENCE_XLSX
 python op_tests/flash_kda/perf_compare.py \
-  --from-xlsx /home/work/aiter_test/flashkda_official_h20_vs_bw1000_performance.xlsx \
+  --from-xlsx "$KDA_REFERENCE_XLSX" \
   --out-expected /tmp/kda_expected.csv
 
 python op_tests/flash_kda/perf_compare.py \
@@ -478,16 +480,17 @@ T=1 短序列系统性偏慢约 13%，绝对差 10–20 µs，属于 launch/CPU 
 
 ### 9. 写回表格（只改 K、L 两列）
 
-目标表：`/home/work/aiter_test/flashkda_official_h20_vs_bw1000_performance_20261109.xlsx`
-（宿主 `/public/home/xuwei01/aiter_test/...`）
+选择包含 H20 参考时延（H 列）、gfx936 实测时延（K 列）和加速比（L 列）的目标工作簿。
 
 方式 A：就地更新，K=实测 ms，L 保留 `=H{row}/K{row}`，其余列、样式、备注合并块不动：
 
 ```bash
 cd /home/work/aiter_test
-cp flashkda_official_h20_vs_bw1000_performance_20261109.xlsx /tmp/backup.xlsx
+read -rp "目标工作簿的完整路径: " KDA_RESULT_XLSX
+export KDA_RESULT_XLSX
+cp -- "$KDA_RESULT_XLSX" /tmp/backup.xlsx
 python - <<'PY'
-import csv, openpyxl
+import csv, os, openpyxl
 
 def norm_dtype(v):
     t = str(v or "").strip().lower()
@@ -514,13 +517,14 @@ for row in csv.DictReader(open("/tmp/kda_measured.csv")):
            norm_dtype(row["state_dtype"]), to_int(row["has_state_in"]), to_int(row["has_state_out"]))
     measured[key] = float(row["mean_ms"])
 
-# 2) 定位 K/L 列（按表头关键字，避免列序变化）
-f = "flashkda_official_h20_vs_bw1000_performance_20261109.xlsx"
+# 2) 核对公式使用的 H、K、L 列
+f = os.environ["KDA_RESULT_XLSX"]
 wb = openpyxl.load_workbook(f)
 ws = wb[wb.sheetnames[0]]
 header = [" ".join(str(c.value or "").replace("\n", " ").split()) for c in ws[1]]
-ms_col = next(i for i, n in enumerate(header, 1) if "bw65" in n)
-ratio_col = next(i for i, n in enumerate(header, 1) if "加速比 bw65" in n)
+ms_col, ratio_col = 11, 12
+if len(header) < ratio_col or "h20" not in header[7].lower() or "ms" not in header[10].lower() or "加速比" not in header[11]:
+    raise ValueError("请核对 H 列的 H20 时延、K 列的实测 ms 和 L 列的加速比")
 
 # 3) 逐行匹配写入
 hit = miss = 0
@@ -544,27 +548,29 @@ print(f"updated={hit} missing={miss} ms_col={ms_col} ratio_col={ratio_col}")
 PY
 ```
 
-方式 B：由原始表生成一份新副本（`fill_bw65_perf_xlsx.py` 会新建工作表逐格复制，保留备注合并块）：
+方式 B：如果已有按单元格复制并保留备注合并区域的填表脚本，可从原始表生成新副本。这里沿用第 8 节设置的 `KDA_REFERENCE_XLSX`。
 
 ```bash
-cd /home/work/aiter_test
-python fill_bw65_perf_xlsx.py \
-  --src flashkda_official_h20_vs_bw1000_performance.xlsx \
+read -rp "填表脚本的完整路径: " KDA_FILL_SCRIPT
+read -rp "输出工作簿的完整路径: " KDA_RESULT_XLSX
+export KDA_RESULT_XLSX
+python "$KDA_FILL_SCRIPT" \
+  --src "$KDA_REFERENCE_XLSX" \
   --measured /tmp/kda_measured.csv \
-  --dst flashkda_official_h20_vs_bw1000_performance_20261109.xlsx
+  --dst "$KDA_RESULT_XLSX"
 ```
 
 写回后自检：
 
 ```bash
 python - <<'PY'
-import openpyxl
-f = "flashkda_official_h20_vs_bw1000_performance_20261109.xlsx"
+import os, openpyxl
+f = os.environ["KDA_RESULT_XLSX"]
 ws = openpyxl.load_workbook(f).active
 print("dims", ws.max_row, ws.max_column, "merged", len(ws.merged_cells.ranges))
 for r in (2, 9, 44, 100, 107):
     h, k = float(ws.cell(r, 8).value), ws.cell(r, 11).value
-    print(r, "h20=", h, "bw65=", k, "speedup=", round(h / k, 2), "L=", ws.cell(r, 12).value)
+    print(r, "h20=", h, "gfx936=", k, "speedup=", round(h / k, 2), "L=", ws.cell(r, 12).value)
 PY
 ```
 
@@ -595,7 +601,7 @@ bash op_tests/flash_kda/accept_hcu.sh --skip-build --skip-tests     # 只重跑 
 | `No module named aiter.jit.module_flash_kda_hcu` | 用 `get_module` 触发（不编译） | 改用 `get_workspace_size` 等 `compile_ops` 路径 |
 | `hipErrorNoBinaryForGpu` | COV 与运行时不符 | DTK 26.10 容器设 `AITER_CODE_OBJECT_VERSION=5` 且 `AITER_REBUILD=1`；DTK 26.04 容器不要设 |
 | `AITER_CSRC_DIR` 指向 `aiter_meta/csrc` | `install_mode` 不是 develop | `echo develop > aiter/install_mode` |
-| `test_fwd` 大面积失败、`final_state` ~1e8 | 运行时/编译器配套问题（HIP 7.2 + DTK 26.10） | 换 `xuwei01_flashkda_test1_bw65`（DTK 26.04） |
+| `test_fwd` 大面积失败、`final_state` ~1e8 | 运行时/编译器配套问题（HIP 7.2 + DTK 26.10） | 使用上表的 DTK 26.04 采集环境 |
 | 比对出现 11 行 `missing` | 变长行 `batch` 写成物理 `B=1` | 变长行 `batch` 写序列条数 `N` |
 | 比对 `missing` 且 dtype 对不上 | 标签写成 `bf16_in_only` 之类 | `state_dtype` 只用 `bf16`/`fp32`/`none`，靠 `has_state_in/out` 区分 |
 | 短序列整体偏慢 10–25% | launch/CPU 开销占比高 | 与同机 `bench_fwd.py` 单点交叉验证，按 ±15%~25% 判定 |

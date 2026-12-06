@@ -100,7 +100,7 @@ def check(outputs, refs, name):
 
 def run_dispatch_cases(lib, arch, results):
     # The capacity is the sum of host-known group lengths, not max(lengths).
-    # NT/NN cross the BW/MLS threshold with the correct sum; TN and uniform
+    # NT/NN cross the large-tile/MLS threshold with the correct sum; TN and uniform
     # cases retain their existing selection and check numerical compatibility.
     for name in ("fp16", "bf16"):
         large_id = 1000 if arch == "gfx936" else 3000

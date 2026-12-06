@@ -16,7 +16,7 @@
 
 **适用对象**
 
-- 需要在 `nmz/bmz/zd/yy` 机器上执行 Triton fused_moe autotune 的项目人员
+- 需要在 gfx928、gfx92a、gfx936 或 gfx938 上执行 Triton fused_moe autotune 的项目人员
 - 需要生成 MoE 配置 JSON 并回归性能/精度的项目与验证人员
 - 一线支持与问题定位人员
 
@@ -110,18 +110,22 @@
 
 ### 4.1 最简训练命令
 
+先运行 `tune-moe-cli --help` 查看支持的 `device_name` 取值，再在当前 shell 中输入目标设备对应的选项。后续示例沿用该变量。
+
 ```bash
-tune-moe-cli nmz int8_channel
+tune-moe-cli --help
+read -rp "device_name: " device_name
+tune-moe-cli "$device_name" int8_channel
 ```
 
 ### 4.2 先看日志判断是否需要训练（推荐）
 
-在框架运行日志中，先检查是否命中已存在的 MoE config：
+在框架运行日志中，先检查是否命中已存在的 MoE config。示例中的 `<device>` 表示框架实际报告的设备名。
 
 ```text
-[aiter] Using default MoE config. Performance might be sub-optimal! Config file not found at /usr/local/lib/python3.10/dist-packages/aiter/ops/triton/configs/moe/E=512,N=168,device_name=BW200.json
-[2026-04-20 17:44:46 TP7] Using default MoE config. Performance might be sub-optimal! Config file not found at /usr/local/lib/python3.10/dist-packages/aiter/ops/triton/configs/moe/E=512,N=168,device_name=BW200.json
-[aiter] Using configuration from /usr/local/lib/python3.10/dist-packages/aiter/ops/triton/configs/moe/E=512,N=336,device_name=BW200,is_bottom=True.json for MoE layer.
+[aiter] Using default MoE config. Performance might be sub-optimal! Config file not found at /usr/local/lib/python3.10/dist-packages/aiter/ops/triton/configs/moe/E=512,N=168,device_name=<device>.json
+[2026-04-20 17:44:46 TP7] Using default MoE config. Performance might be sub-optimal! Config file not found at /usr/local/lib/python3.10/dist-packages/aiter/ops/triton/configs/moe/E=512,N=168,device_name=<device>.json
+[aiter] Using configuration from /usr/local/lib/python3.10/dist-packages/aiter/ops/triton/configs/moe/E=512,N=336,device_name=<device>,is_bottom=True.json for MoE layer.
 ```
 
 判断规则：
@@ -141,7 +145,7 @@ tune-moe-cli nmz int8_channel
 ### 4.4 benchmark-only 命令
 
 ```bash
-tune-moe-cli nmz int8_channel --benchmark
+tune-moe-cli "$device_name" int8_channel --benchmark
 ```
 
 该模式只跑 benchmark，不执行训练步骤。
@@ -153,7 +157,7 @@ tune-moe-cli nmz int8_channel --benchmark
 ### 阶段A：训练并生成配置（默认包含 benchmark）
 
 ```bash
-tune-moe-cli nmz int8_channel \
+tune-moe-cli "$device_name" int8_channel \
   --tp-list 1,2,4,8 \
   --num-experts 256 \
   --hidden-size-default 2048 \
@@ -166,7 +170,7 @@ tune-moe-cli nmz int8_channel \
 ### 阶段B（可选）：benchmark-only 复核
 
 ```bash
-tune-moe-cli nmz int8_channel \
+tune-moe-cli "$device_name" int8_channel \
   --tp-list 1,2,4,8 \
   --num-experts 256 \
   --hidden-size-default 2048 \
@@ -254,7 +258,7 @@ tune-moe-cli nmz int8_channel \
 示例：
 
 ```bash
-tune-moe-cli nmz int8 --kill
+tune-moe-cli "$device_name" int8 --kill
 ```
 
 补充：

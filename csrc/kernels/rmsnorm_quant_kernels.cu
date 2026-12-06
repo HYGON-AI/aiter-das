@@ -54,7 +54,7 @@
 namespace aiter {
 
 // Max of three f32. V_MAX3_F32 is a GFX9 VOP3 instruction present on
-// gfx92a/936/938/946 (it is listed in the Shaobo ISA release notes), and the
+// gfx92a/936/938/946 (it is listed in the gfx946 ISA release notes), and the
 // asm form guarantees it instead of relying on the compiler contracting a
 // fmaxf chain.
 //

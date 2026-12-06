@@ -2,7 +2,7 @@
 
 [返回最新用法与性能](../custom_allreduce.md)
 
-gfx936：BW200 / UBB BW1000，80 CU；gfx938：BW1100，72 CU。测试使用TP2/TP4、单机IPC。
+gfx936：80 CU；gfx938：72 CU。测试使用TP2/TP4、单机IPC。
 每行30样本，Graph每样本32次操作，取每次较慢rank。单位μs；RCCL包含clone。复制、RNE与同步保护均保留。
 每架构1376组（含旧基线完整tile、Graph/eager、各dtype与后端）通过精度检查。所有样本保留。
 标有 `*` 的Graph行CV>10%；表中只列BF16，完整FP16/BF16/FP32统计单独保存在测试数据归档中，不随源码分发。

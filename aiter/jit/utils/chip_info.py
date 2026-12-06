@@ -8,7 +8,7 @@ import subprocess
 _PERF_MODEL_CHIP_ARCHS = {
     # Perf Model selects the simulated chip independently from the compiler.
     # Its virtual device cannot reliably answer hipcc's ``native`` target
-    # discovery, so keep the build target explicit when Shaobo is requested.
+    # discovery, so keep the build target explicit for the gfx946 model.
     "sb": "gfx946",
     "sbx2": "gfx946",
     "sbx4": "gfx946",

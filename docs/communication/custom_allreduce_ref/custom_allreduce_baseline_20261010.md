@@ -12,7 +12,7 @@ Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 | 项目 | gfx936 | gfx938 |
 |---|---|---|
-| GPU / CU | BW200, UBB BW1000 / 80 CU | BW1100 / 72 CU |
+| CU 数 | 80 | 72 |
 | 软件 | DTK 26.04、HIP 6.3.26113、PyTorch 2.11.0 | DTK 26.04、HIP 6.3.26113、PyTorch 2.11.0 |
 | 并行与模式 | 2张GPU，TP2，IPC，未量化 | 2张GPU，TP2，IPC，未量化 |
 

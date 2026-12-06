@@ -240,7 +240,7 @@ def get_extend_benchmark_configs():
         # (2, 16, 8192, 4096, 512, 64, 128, "non-absorb", 1, False, -1, False),
         # (2, 16, 8192, 4096, 512, 64, 128, "absorb", 1, False, -1, False),
         # (2, 16, 16324, 8192, 512, 64, 128, "absorb", 1, False, -1, False),
-        # log 形状 + 命中 BW200B-EXTEND_ATTENTION-V2-FP16.json 两条 key
+        # log 形状 + 命中 gfx938 的 EXTEND_ATTENTION-V2-FP16 调优表中的两个条目
         (2, 16, 4096, 555, 128, 64, 128, "non-absorb", 1, True, -1, False),
         (16, 16, 556, 3, 128, 64, 128, "non-absorb", 1, True, -1, False),
         (16, 16, 556, 32, 128, 64, 128, "non-absorb", 1, True, -1, False),

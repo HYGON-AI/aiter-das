@@ -205,7 +205,7 @@ python -B op_tests/test_paged_mqa_logits.py --cpu-reference --kernel-id 4
 
 | 项目 | gfx936 | gfx938 |
 |---|---|---|
-| 设备 | GPU0，BW200 / UBB BW1000 | GPU0，BW1101 |
+| 测试卡 | GPU0 | GPU0 |
 | CU 数 | 80 | 64 |
 | 可见显存 | 65520 MiB | 147440 MiB |
 | 测试日期 | 2026-09-17 | 2026-09-17 |
@@ -267,7 +267,7 @@ python -B op_tests/test_paged_mqa_logits.py --cpu-reference --kernel-id 4
 
 “快 / 平 / 慢”按 `T_AITER/T_original` 判断：小于 `0.98` 为快，`[0.98,1.02]` 为平，大于 `1.02` 为慢。因此提升为小幅正值的 case 仍可能归为持平。CV 为 7 轮样本的标准差除以均值；下文“最大 CV”取组内两种实现的最大值。
 
-## BMZ（BW200 / gfx936）
+## gfx936
 
 ### 总览
 
@@ -335,7 +335,7 @@ python -B op_tests/test_paged_mqa_logits.py --cpu-reference --kernel-id 4
 | 64 | 64 | 32768 | 6 | 622.408 | 893.606 | +43.57% | 622.895 | 898.007 | +44.17% |
 | 64 | 64 | 131072 | 6 | 2532.059 | 3513.495 | +38.76% | 2548.157 | 3518.628 | +38.09% |
 
-## TJ（BW1101 / gfx938）
+## gfx938
 
 ### 总览
 
@@ -532,7 +532,7 @@ python -B -m pytest -q op_tests/test_paged_mqa_logits.py -k TestPagedMQAHY4
 
 仅需原算子对比时省略`--with-topk`；原算子provider可通过`--original-module`指定，必须提供相同ABI。脚本不安装依赖、不自动切换到sparse-mask。默认保持AITER-only可运行；原有`--bench`/`--shape-set`的预分配Triton比较入口保留，不能与HY4接口分配口径混用。新增命令用于重测当前checkout；硬件、工具链、原算子版本或当前代码改变后，应以新JSON为准，不保证逐微秒重现历史表值。
 
-新增入口已于2026-09-22在nmz-1/gfx938验证：3项HY4 R1/R4回归、70项原有HCU/API回归通过；三个完整shape的双方logits及同一个TopK组合均通过eager、Graph和计时后检查。两组长KV的Q/cache/weights字节hash与原测量一致。短KV首次采样因尖峰标为NOISY并完整保留，同卡单独复测后全部稳定（最大CV 0.781%）。以上历史性能表没有用本次验证采样替换。
+新增入口已于2026-09-22在 gfx938 上验证：3项HY4 R1/R4回归、70项原有HCU/API回归通过；三个完整shape的双方logits及同一个TopK组合均通过eager、Graph和计时后检查。两组长KV的Q/cache/weights字节hash与原测量一致。短KV首次采样因尖峰标为NOISY并完整保留，同卡单独复测后全部稳定（最大CV 0.781%）。以上历史性能表没有用本次验证采样替换。
 
 ## 版本与数据追溯
 

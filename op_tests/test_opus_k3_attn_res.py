@@ -1334,7 +1334,7 @@ def run_weighted_benchmark(
     speedup is what one Kimi K3 forward pass would actually see.
 
     Caution when reading small token counts: ``_event_time_us`` measures
-    ``max(host dispatch, device execution)``. Measured on bw25/gfx936, a single
+    ``max(host dispatch, device execution)``. Measured on gfx936, a single
     dispatch costs about 37 us through the Opus pybind wrapper and about 72 us
     through Triton's Python launch path, and the per-call time is flat from
     tokens=1 to tokens=17. Below a few hundred tokens these rows therefore

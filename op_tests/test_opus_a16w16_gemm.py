@@ -20,7 +20,7 @@ kernelId 简表：
 正确性测试（gfx936）：
 ``GPU_ARCHS=gfx936 AITER_REBUILD=1 python -m pytest -q op_tests/test_opus_a16w16_gemm.py -s``
 
-正确性测试（少伯 perf-model/gfx946）：
+正确性测试（gfx946 perf-model）：
 ``GPU_CHIP=sb AITER_REBUILD=1 python -m pytest -q op_tests/test_opus_a16w16_gemm.py -s``
 
 测试输入与参考 GEMM 均在 CPU 生成/计算，GPU 侧只执行待测 Opus kernel 和数据拷贝，

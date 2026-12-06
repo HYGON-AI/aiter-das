@@ -2,7 +2,7 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 """FlashKDA HCU 接入验收：性能 sweep（对齐性能表的分组与计时口径）。
 
-产出 CSV，供 ``perf_compare.py`` 与性能表 ``bw1000 同口径 ms`` 列逐行比对。
+产出 CSV，供 ``perf_compare.py`` 与性能表中的 gfx936 参考时延（ms）逐行比对。
 计时方式复用 ``bench_fwd.bench_fn``（warmup/iters/repeats + CUDA event，取 mean/min/max）。
 
 用法：

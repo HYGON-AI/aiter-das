@@ -4,9 +4,9 @@
 // Reduce-sum along the last dimension.
 //
 // Two arch paths (host-dispatched):
-//   gfx936/gfx938 — W table tuned on real nmz; buffer_load + SLC
+//   gfx936/gfx938 — W table tuned on gfx938 hardware; buffer_load + SLC
 //   gfx946        — same 1-wave=1-row skeleton; 256B-line aware defaults;
-//                   W table is provisional (retune on sb / real 946)
+//                   W table is provisional (retune on the gfx946 model and hardware)
 //
 // Shared design:
 //   - 1 wave = 1 row; W waves/block
@@ -36,7 +36,7 @@ constexpr int kLoadBytes        = 16; // dwordx4
 enum class ReduceSumArch
 {
     Gfx938, // gfx936 / gfx938 family (64B cacheline, LDS 64KB)
-    Gfx946, // shaobo (256B cacheline, LDS 128KB)
+    Gfx946, // 256B cacheline, LDS 128KB
 };
 
 using i32x4 = int __attribute__((ext_vector_type(4)));
@@ -72,7 +72,7 @@ buffer_load_dwordx4_vgpr(i32x4 srsrc, int32_t voffset, int32_t aux = 0)
                               llvm_buffer_load_dwordx4(srsrc, voffset, /*soffset=*/0, aux));
 }
 
-// gfx938: SLC helped on real nmz. gfx946: start with aux=0 until retuned.
+// gfx938: SLC improved measured performance. gfx946: start with aux=0 until retuned.
 constexpr int32_t kAuxSlcGfx938 = 2;
 constexpr int32_t kAuxSlcGfx946 = 0;
 
@@ -139,7 +139,7 @@ __device__ __forceinline__ float scalar_load_sum(const scalar_t* ptr)
 }
 
 // ---------------------------------------------------------------------------
-// gfx938 path (nmz-tuned)
+// gfx938 path
 // ---------------------------------------------------------------------------
 
 template <typename scalar_t>
@@ -215,7 +215,7 @@ __global__ void reduce_sum_kernel_scalar_gfx938(const scalar_t* __restrict__ inp
     }
 }
 
-// Tuned on real gfx938 / nmz.
+// Tuned on gfx938 hardware.
 inline int pick_waves_per_block_gfx938(int64_t batch, int64_t dim, int override_w)
 {
     if(override_w > 0)
@@ -248,7 +248,7 @@ inline int pick_waves_per_block_gfx938(int64_t batch, int64_t dim, int override_
 }
 
 // ---------------------------------------------------------------------------
-// gfx946 path (shaobo) — provisional W; retune offline on PerfModel / real HW
+// gfx946 path — provisional W; retune offline on PerfModel / real HW
 //
 // 256B cacheline: dwordx4 keeps working (16 lanes × 16B = 1 line). Keep the
 // same 1-wave=1-row mapping; only aux / default W differ until tuned.
@@ -330,7 +330,7 @@ __global__ void reduce_sum_kernel_scalar_gfx946(const scalar_t* __restrict__ inp
 }
 
 // Provisional defaults for gfx946 (NOT final). Safe for small-size verify;
-// replace after overnight W sweep on PerfModel / real shaobo.
+// replace after overnight W sweep on PerfModel / gfx946 hardware.
 inline int pick_waves_per_block_gfx946(int64_t batch, int64_t dim, int override_w)
 {
     if(override_w > 0)

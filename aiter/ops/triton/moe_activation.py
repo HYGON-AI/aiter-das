@@ -82,7 +82,7 @@ def activation_and_mul_kernel(
 
 
 def get_triton_activation_and_mul_config(M, _N):
-    # 2 configs tuned on gfx938 (BW1000B), bf16:
+    # 2 configs tuned on gfx938, bf16:
     # small-M: BS128_W1 — stable, low overhead for decode
     # large-M: BS1024_W1 — ~1.4-1.7x faster than old BS512_W4 at M>=4K
     if M <= 16:
@@ -241,7 +241,7 @@ def _gelu_tanh(x):
 
 
 def get_triton_gelu_tanh_and_mul_config(M, _N):
-    # 2 configs tuned on gfx930 (BW1000B), bf16:
+    # 2 configs tuned on gfx930, bf16:
     # small-M: BS128_W1 — stable, low overhead for decode
     # large-M: BS1024_W1 — same access pattern as gated GELU/SiLU
     if M <= 16:
@@ -250,7 +250,7 @@ def get_triton_gelu_tanh_and_mul_config(M, _N):
 
 
 def get_triton_gelu_tanh_no_mul_config(M, N):
-    # 2 configs tuned on gfx930 (BW1000B), bf16:
+    # 2 configs tuned on gfx930, bf16:
     # small-M: BS128_W1 — stable, low overhead for decode
     # large-M: BS1024_W2 — same access pattern as non-gated GELU/SiLU
     if M <= 16:
@@ -439,7 +439,7 @@ def triton_gelu_and_mul(out: torch.Tensor, input: torch.Tensor) -> None:
 
 
 def get_triton_swiglu_variant_config(M, D):
-    # 2 configs tuned on gfx930 (BW1000B), bf16:
+    # 2 configs tuned on gfx930, bf16:
     # small-M: BS128_W1 — stable, low overhead for decode
     # large-M: BS1024_W1 — ~1.3-2.1x faster than old BS256_W2 at M>=4K
     if M <= 16:

@@ -221,7 +221,7 @@ check_moe_routing_status(b.status)  # 捕获外检查
 init/finalize的full=prepare+scatter+gather；Scatter的full=prepare+scatter；
 Gather的full=prepare+gather，专家输出在计时前准备。没有包含专家GEMM或通信。
 eager/Graph各7轮交替顺序，预分配buffer、JIT/warmup在计时外。
-测试设备为 gfx936/BW1000 64G 和 gfx938/BW1101。
+测试设备为 gfx936 和 gfx938。
 
 当前完整链耗时（μs，7轮中位数）：
 
