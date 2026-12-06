@@ -16,10 +16,10 @@
 
 - **INT8 W4A8、WFP4A8、部分 channelwise FP8 W8A8** 有 `moe_align` 和远端写零的实现。使用前仍需核对设备、量化、shape 以及实际命中的两阶段 kernel。对于 INT8 W4A8，如果原始 scale 定义为 `实际权重 = 有符号 INT4 值 × scale`，传给 MoE-C 的 `w1_scale`、`w2_scale` 都需除以 16，以补偿 GEMM 将 nibble 扩到 INT8 高位。见 [W4A8 量化用例](../../op_tests/ci_tests/test_aiter_moe_with_config_w4a8_perchannel.py#L789)。
 - **Channelwise INT8/FP8 W8A8 走 `ck_sorting` 时**，排序固定传 `expert_mask=None`，因此会忽略调用方的映射。当前随仓的 INT8 W8A8 channelwise 配置都属于这类。FP8 配置包含两种路径，同一组权重也可能随 token 数换路径。对当前八位数 W8A8 `MODE`，百万位为 `1` 选择 `moe_align`。检查执行端对实际 token 数选到的两阶段配置。
-- **W16A16** 将 `expert_map >= 0` 转成 CK mask 并在排序时跳过远端路由。本地权重需按全局 ID 升序。当前合并从未初始化的中间缓冲复制或求和，可能读到被跳过的路由槽。含远端路由的 W16A16 EP 应选已验证的其他后端。
+- **W16A16** 将 `expert_map >= 0` 转成 CK mask 并在排序时跳过远端路由，输出归并使用同一个 mask。本地权重按全局 ID 升序摆放。gfx936 的 Qwen4-35B-A3B 配置使用 `K=2048`、`N=512`、top-k 8，EP2 和 EP4 每 rank 分别使用 128 和 64 个专家。调用方使用本地专家数选型和打包权重，执行时传全局专家数和映射。
 - **W4A16、WFP4A16、INT8 W8A16 及通用 blockwise 路径** 应按具体 kernel 核验。部分 Marlin kernel 直接用专家 ID 计算权重偏移，部分 blockwise kernel 遇到 `-1` 直接返回而后续仍无 mask 求和。接口能接收映射不足以确认这些路径支持混合路由。
 
-源码见 [MODE 和排序选择](../../aiter/fused_moe_c.py#L2122)、[`ck_sorting` 的调用](../../aiter/fused_moe_c.py#L4264)、[W16A16 mask 转换](../../aiter/fused_moe_c.py#L250)、[中间缓冲](../../aiter/fused_moe_c.py#L4113) 和 [输出合并](../../aiter/fused_moe_c.py#L4389)。
+源码见 [W16A16 排序与 mask 转换](../../aiter/fused_moe_c.py#L536) 和 [输出合并](../../aiter/fused_moe_c.py#L4940)。
 
 ## 路由和权重如何对应
 
@@ -82,8 +82,8 @@ python -m pytest -q op_tests/test_moe_ep.py \
 
 | 脚本 | 覆盖 |
 | --- | --- |
-| `test_moe_ep.py` | Triton W16A16，FP16 top-1 和 BF16 top-4，含 in-place 用例。 |
+| `test_moe_ep.py` | Triton W16A16，FP16 top-1 和 BF16 top-4，含 in-place 用例。gfx936 上还验证 MoE-C W16A16 BF16 top-8 的 EP2 和 EP4。 |
 | `test_moe_w8a8_ep.py` | Triton INT8 W8A8 channelwise、MoE-C INT8 W4A8 channelwise。 |
 | `test_moe_wna16_ep.py` | ASM INT4 W4A16，group size 32，覆盖对称和带显式 zero-point 的非对称权重。 |
 
-测试在单卡上模拟两个 EP rank，覆盖全本地、全远端和混合路由，以及融合共享专家和禁用 ID。每个 rank 对照独立的 PyTorch 参考并检查无本地路由的 token 输出为零，两个 rank 的贡献之和对照未分片参考。跨设备通信需在框架侧单独验证。
+测试在单卡上模拟 EP rank，覆盖全本地、全远端和混合路由。其他量化用例还覆盖融合共享专家和禁用 ID。每个 rank 对照独立的 PyTorch 参考并检查无本地路由的 token 输出为零，所有 rank 的贡献之和对照未分片参考。跨设备通信需在框架侧单独验证。
