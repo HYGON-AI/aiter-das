@@ -35,7 +35,6 @@ template <
     typename state_type = float,
     typename accm_type = ck_tile::fp32_t,
     bool Store_checkpoint_ = false,
-    bool Checkpoint_pair_store_ = false,
     bool Checkpoint_full_barrier_ = true,
     typename Params = Delta_rule_params>
 void run_chunk_gated_delta_rule_fwd_impl(Params &params, hipStream_t stream)
@@ -53,7 +52,7 @@ void run_chunk_gated_delta_rule_fwd_impl(Params &params, hipStream_t stream)
         Store_final_state_, Save_new_value_,
         Exp_mode_, Transpose_state_, Is_varlen_,
         VarlenIndexT_, elem_type, state_type, accm_type,
-        Store_checkpoint_, Checkpoint_pair_store_, Checkpoint_full_barrier_>;
+        Store_checkpoint_, Checkpoint_full_barrier_>;
 
     constexpr int    kBlockV   = Kernel_traits::kBlockV;
     constexpr int    kThreads  = Kernel_traits::kThreads;
@@ -88,7 +87,6 @@ template <
     bool Is_varlen,
     typename VarlenIndexT,
     bool Store_checkpoint = false,
-    bool Checkpoint_pair_store = false,
     bool Checkpoint_full_barrier = true,
     typename Params = Delta_rule_params>
 void dispatch_chunk_gated_delta_rule_fwd_exp_mode(
@@ -106,7 +104,7 @@ void dispatch_chunk_gated_delta_rule_fwd_exp_mode(
             Use_G, Use_GK, Use_initial_state, Store_final_state,
             Save_new_value, ExpMode::Natural, Transpose_state, Is_varlen,
             VarlenIndexT, T, StateT, ck_tile::fp32_t,
-            Store_checkpoint, Checkpoint_pair_store, Checkpoint_full_barrier,
+            Store_checkpoint, Checkpoint_full_barrier,
             Params>(params, stream);
     } else {
         switch (exp_mode) {
@@ -116,7 +114,7 @@ void dispatch_chunk_gated_delta_rule_fwd_exp_mode(
                 Use_G, Use_GK, Use_initial_state, Store_final_state,
                 Save_new_value, ExpMode::Natural, Transpose_state, Is_varlen,
                 VarlenIndexT, T, StateT, ck_tile::fp32_t,
-                Store_checkpoint, Checkpoint_pair_store, Checkpoint_full_barrier,
+                Store_checkpoint, Checkpoint_full_barrier,
                 Params>(params, stream);
             break;
         case ExpMode::Exp2:
@@ -125,7 +123,7 @@ void dispatch_chunk_gated_delta_rule_fwd_exp_mode(
                 Use_G, Use_GK, Use_initial_state, Store_final_state,
                 Save_new_value, ExpMode::Exp2, Transpose_state, Is_varlen,
                 VarlenIndexT, T, StateT, ck_tile::fp32_t,
-                Store_checkpoint, Checkpoint_pair_store, Checkpoint_full_barrier,
+                Store_checkpoint, Checkpoint_full_barrier,
                 Params>(params, stream);
             break;
         case ExpMode::SafeNatural:
@@ -139,7 +137,7 @@ void dispatch_chunk_gated_delta_rule_fwd_exp_mode(
                     Use_G, Use_GK, Use_initial_state, Store_final_state,
                     Save_new_value, ExpMode::SafeNatural, Transpose_state, Is_varlen,
                     VarlenIndexT, T, StateT, ck_tile::fp32_t,
-                    Store_checkpoint, Checkpoint_pair_store, Checkpoint_full_barrier,
+                    Store_checkpoint, Checkpoint_full_barrier,
                     Params>(params, stream);
             }
             break;
@@ -159,7 +157,6 @@ template <
     typename StateT,
     int kBlockV,
     bool Store_checkpoint = false,
-    bool Checkpoint_pair_store = false,
     bool Checkpoint_full_barrier = true,
     typename Params = Delta_rule_params>
 void run_chunk_gated_delta_rule_fwd_k128_v128_bv(
@@ -184,14 +181,14 @@ void run_chunk_gated_delta_rule_fwd_k128_v128_bv(
             dispatch_chunk_gated_delta_rule_fwd_exp_mode<
                 T, StateT, kBlockV, Use_G_, Use_GK_, Use_initial_state_,
                 Store_final_state_, Save_new_value_, Transpose_state_,
-                Is_varlen_, int32_t, Store_checkpoint, Checkpoint_pair_store,
+                Is_varlen_, int32_t, Store_checkpoint,
                 Checkpoint_full_barrier, Params>(params, stream, exp_mode);
         } else {
             INDEX_SWITCH(params.index_is_int64, IndexT, [&] {
                 dispatch_chunk_gated_delta_rule_fwd_exp_mode<
                     T, StateT, kBlockV, Use_G_, Use_GK_, Use_initial_state_,
                     Store_final_state_, Save_new_value_, Transpose_state_,
-                    Is_varlen_, IndexT, Store_checkpoint, Checkpoint_pair_store,
+                    Is_varlen_, IndexT, Store_checkpoint,
                     Checkpoint_full_barrier, Params>(params, stream, exp_mode);
             });
         }

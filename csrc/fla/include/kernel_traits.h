@@ -35,7 +35,6 @@ template <
     typename state_type = float,
     typename accm_type = ck_tile::fp32_t,
     bool Store_checkpoint_ = false,
-    bool Checkpoint_pair_store_ = false,
     bool Checkpoint_full_barrier_ = true>
 struct chunk_gated_delta_rule_fwd_traits
 {
@@ -61,7 +60,6 @@ struct chunk_gated_delta_rule_fwd_traits
     constexpr static bool Transpose_state           = Transpose_state_;
     constexpr static bool Is_varlen                 = Is_varlen_;
     constexpr static bool Store_checkpoint          = Store_checkpoint_;
-    constexpr static bool Checkpoint_pair_store     = Checkpoint_pair_store_;
     constexpr static bool Checkpoint_full_barrier   = Checkpoint_full_barrier_;
 
     // --- head dims ---

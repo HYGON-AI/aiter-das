@@ -12,7 +12,6 @@ void run_chunk_gated_delta_rule_fwd_bf16_state_fp32_bv16_checkpoint(
     run_chunk_gated_delta_rule_fwd_k128_v128_bv<
         ck_tile::bf16_t, float, 16,
         /*Store_checkpoint=*/true,
-        /*Checkpoint_pair_store=*/true,
         /*Checkpoint_full_barrier=*/true,
         Checkpoint_delta_rule_params>(params, stream, exp_mode);
 }

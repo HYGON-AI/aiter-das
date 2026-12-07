@@ -31,6 +31,30 @@ def _require_hip() -> None:
         pytest.skip("ROCm/HIP CUDA-compatible device required")
 
 
+@pytest.fixture(autouse=True)
+def _clear_force_bv_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("AITER_FLA_FORCE_BV", raising=False)
+
+
+def _auto_baseline_uses_same_bv(p: int) -> bool:
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    if not getattr(props, "gcnArchName", "").startswith("gfx938"):
+        return True
+    cp_bv = 16 if p < 12 else 32
+    if props.multi_processor_count == 72:
+        if p <= 9:
+            base_bv = 16
+        elif p <= 18:
+            base_bv = 32
+        elif p <= 36:
+            base_bv = 64
+        else:
+            base_bv = 128
+    else:
+        base_bv = 64 if 2 * p >= 128 else cp_bv
+    return base_bv == cp_bv
+
+
 def _exact(actual: torch.Tensor, expected: torch.Tensor) -> None:
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
@@ -256,7 +280,7 @@ def test_invalid_offset_is_not_exported(offset: int) -> None:
 def test_direct_strided_cache_indices_and_nulls(
     monkeypatch: pytest.MonkeyPatch, row_pad: int, null_index: int, bv: str
 ) -> None:
-    """Cover aligned (pair store) and odd-padded (scalar fallback) row strides."""
+    """Cover aligned and odd-padded row strides."""
     _require_hip()
     monkeypatch.setenv("AITER_FLA_FORCE_BV", bv)
 
@@ -579,6 +603,46 @@ def test_packed_inputs_and_mapped_initial_state_pool() -> None:
     assert (state[[1, 2]] == 23.0).all()
 
 
+@pytest.mark.parametrize("bv", ["16", "32"])
+@pytest.mark.parametrize(
+    "lengths,offsets",
+    [
+        ((64,), (64,)),
+        ((71, 128, 193), (64, 64, 192)),
+    ],
+)
+def test_terminal_interior_and_single_chunk_boundaries(
+    monkeypatch: pytest.MonkeyPatch,
+    bv: str,
+    lengths: tuple[int, ...],
+    offsets: tuple[int, ...],
+) -> None:
+    """Cover nt=1 (no interior boundary) and nt>=2 last_chunk full/tail boundaries."""
+    _require_hip()
+    monkeypatch.setenv("AITER_FLA_FORCE_BV", bv)
+
+    arguments = _make_inputs(lengths=lengths)
+    state = torch.full_like(arguments["initial_state"], 19.0)
+    cp_offsets = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+
+    actual = chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(
+        **arguments,
+        checkpoint_state=state,
+        checkpoint_offsets=cp_offsets,
+    )
+    baseline = chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(**arguments)
+    for x, y in zip(actual, baseline):
+        _exact(x, y)
+
+    start = 0
+    for row, (length, offset) in enumerate(zip(lengths, offsets)):
+        if 0 < offset < length and offset % 64 == 0:
+            _exact(state[row], _run_prefix_final(arguments, row, start, offset)[0])
+        else:
+            assert (state[row] == 19.0).all()
+        start += length
+
+
 @pytest.mark.parametrize("heads", [12, 24, 48])
 def test_production_heads_repeated_internal_offsets(heads: int) -> None:
     _require_hip()
@@ -586,6 +650,7 @@ def test_production_heads_repeated_internal_offsets(heads: int) -> None:
     state = torch.empty_like(arguments["initial_state"])
     offsets = torch.tensor([64], device="cuda", dtype=torch.int32)
     baseline = chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(**arguments)
+    same_bv = _auto_baseline_uses_same_bv(heads)
     for offset in (64, 1024, 1984):
         offsets.fill_(offset)
         actual = chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(
@@ -593,9 +658,15 @@ def test_production_heads_repeated_internal_offsets(heads: int) -> None:
             checkpoint_state=state,
             checkpoint_offsets=offsets,
         )
-        for x, y in zip(actual, baseline):
-            _exact(x, y)
-        _exact(state[0], _run_prefix_final(arguments, 0, 0, offset)[0])
+        prefix_final = _run_prefix_final(arguments, 0, 0, offset)[0]
+        if same_bv:
+            for x, y in zip(actual, baseline):
+                _exact(x, y)
+            _exact(state[0], prefix_final)
+        else:
+            for x, y in zip(actual, baseline):
+                torch.testing.assert_close(x, y, atol=2e-3, rtol=2e-2)
+            torch.testing.assert_close(state[0], prefix_final, atol=2e-3, rtol=2e-2)
 
 
 @pytest.mark.parametrize(

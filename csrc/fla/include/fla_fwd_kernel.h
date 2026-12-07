@@ -36,10 +36,8 @@ run_chunk_gated_delta_rule_fwd_chunk_bv16(
     typename Kernel_traits::Element *__restrict__ h_low_tile,
     typename Kernel_traits::Element *__restrict__ w_lds_tile,
     typename Kernel_traits::Element *__restrict__ k_lds_tile,
-    const int next_valid_t = Kernel_traits::kBlockT,
-    const CheckpointTarget &checkpoint = {})
+    const int next_valid_t = Kernel_traits::kBlockT)
 {
-    export_fp32_checkpoint<Kernel_traits>(params, checkpoint, chunk, v_begin, state_reg);
     static_assert(Kernel_traits::kBlockV == 16,
                   "chunk_gated_delta_rule_fwd currently supports BV16 only");
 
@@ -609,12 +607,10 @@ run_chunk_gated_delta_rule_fwd_chunk_bv32_mmac(
     typename Kernel_traits::Element *__restrict__ h_low_tile,
     typename Kernel_traits::Element *__restrict__ w_lds_tile,
     typename Kernel_traits::Element *__restrict__ k_lds_tile,
-    const int next_valid_t = Kernel_traits::kBlockT,
-    const CheckpointTarget &checkpoint = {})
+    const int next_valid_t = Kernel_traits::kBlockT)
 {
     static_assert(Kernel_traits::kBlockV == 32,
                   "run_chunk_gated_delta_rule_fwd_chunk_bv32_mmac requires BV32");
-    export_fp32_checkpoint<Kernel_traits>(params, checkpoint, chunk, v_begin, state_reg);
 
     using Element = typename Kernel_traits::Element;
     using index_t = typename Kernel_traits::index_t;
@@ -2527,10 +2523,11 @@ run_chunk_gated_delta_rule_fwd_kernel_body_bv32(
                 Kernel_traits, Params, true, true, true>(
                 params, 0, 0, BT, BT - 1, v_begin, k_ptr, w_ptr, u_ptr,
                 h_ptr, v_new_ptr, g_ptr, gk_ptr, state_reg, w_carried,
-                v_tile, h_low_tile, nullptr, k_lds_tile, chunk0_next_valid_t,
-                checkpoint);
+                v_tile, h_low_tile, nullptr, k_lds_tile, chunk0_next_valid_t);
 
             for (int chunk = 1; chunk <= nt - 2; ++chunk) {
+                export_fp32_checkpoint<Kernel_traits>(
+                    checkpoint, chunk, v_begin, state_reg);
                 const int t_begin = chunk * BT;
                 const int last_idx = t_begin + BT - 1;
                 const int next_valid_t = (chunk == nt - 2) ? last_valid_t : BT;
@@ -2539,8 +2536,14 @@ run_chunk_gated_delta_rule_fwd_kernel_body_bv32(
                     params, chunk, t_begin, BT, last_idx, v_begin, k_ptr,
                     w_ptr, u_ptr, h_ptr, v_new_ptr, g_ptr, gk_ptr,
                     state_reg, w_carried, v_tile, h_low_tile, nullptr,
-                    k_lds_tile, next_valid_t, checkpoint);
+                    k_lds_tile, next_valid_t);
             }
+
+            // Valid interior checkpoint offsets satisfy 0 < offset < seqlen and
+            // offset % BT == 0, so checkpoint.chunk is always in [1, last_chunk]
+            // (never 0) and is unreachable when nt <= 1.
+            export_fp32_checkpoint<Kernel_traits>(
+                checkpoint, last_chunk, v_begin, state_reg);
         }
 
         if (last_valid_t > 0) {
@@ -2551,14 +2554,14 @@ run_chunk_gated_delta_rule_fwd_kernel_body_bv32(
                     params, last_chunk, last_t_begin, BT, last_idx, v_begin,
                     k_ptr, w_ptr, u_ptr, h_ptr, v_new_ptr, g_ptr, gk_ptr,
                     state_reg, w_carried, v_tile, h_low_tile, nullptr,
-                    k_lds_tile, BT, checkpoint);
+                    k_lds_tile, BT);
             } else {
                 run_chunk_gated_delta_rule_fwd_chunk_bv32_mmac<
                     Kernel_traits, Params, false, true, false>(
                     params, last_chunk, last_t_begin, last_valid_t, last_idx,
                     v_begin, k_ptr, w_ptr, u_ptr, h_ptr, v_new_ptr, g_ptr,
                     gk_ptr, state_reg, w_carried, v_tile, h_low_tile, nullptr,
-                    k_lds_tile, BT, checkpoint);
+                    k_lds_tile, BT);
             }
         }
     }
@@ -2742,9 +2745,11 @@ run_chunk_gated_delta_rule_fwd_kernel_body_bv16(
                 Kernel_traits, Params, true, true, true, true, 0, false>(
                 params, 0, 0, BT, BT - 1, v_begin, k_ptr, w_ptr, u_ptr, h_ptr,
                 v_new_ptr, g_ptr, gk_ptr, state_reg, v_tile, h_low_tile,
-                w_lds_tile, k_lds_tile, chunk0_next_valid_t, checkpoint);
+                w_lds_tile, k_lds_tile, chunk0_next_valid_t);
 
             for (int chunk = 1; chunk <= nt - 2; ++chunk) {
+                export_fp32_checkpoint<Kernel_traits>(
+                    checkpoint, chunk, v_begin, state_reg);
                 const int t_begin = chunk * BT;
                 const int last_idx = t_begin + BT - 1;
                 const int next_valid_t = (chunk == nt - 2) ? last_valid_t : BT;
@@ -2753,9 +2758,14 @@ run_chunk_gated_delta_rule_fwd_kernel_body_bv16(
                     kCarriedWYoungerVmem, false>(
                     params, chunk, t_begin, BT, last_idx, v_begin, k_ptr, w_ptr,
                     u_ptr, h_ptr, v_new_ptr, g_ptr, gk_ptr, state_reg, v_tile,
-                    h_low_tile, w_lds_tile, k_lds_tile, next_valid_t,
-                    checkpoint);
+                    h_low_tile, w_lds_tile, k_lds_tile, next_valid_t);
             }
+
+            // Valid interior checkpoint offsets satisfy 0 < offset < seqlen and
+            // offset % BT == 0, so checkpoint.chunk is always in [1, last_chunk]
+            // (never 0) and is unreachable when nt <= 1.
+            export_fp32_checkpoint<Kernel_traits>(
+                checkpoint, last_chunk, v_begin, state_reg);
         }
 
         if (last_valid_t > 0) {
@@ -2768,7 +2778,7 @@ run_chunk_gated_delta_rule_fwd_kernel_body_bv16(
                         params, last_chunk, last_t_begin, BT, last_idx, v_begin,
                         k_ptr, w_ptr, u_ptr, h_ptr, v_new_ptr, g_ptr, gk_ptr,
                         state_reg, v_tile, h_low_tile, w_lds_tile, k_lds_tile,
-                        BT, checkpoint);
+                        BT);
                 } else {
                     run_chunk_gated_delta_rule_fwd_chunk_bv16<
                         Kernel_traits, Params, true, true, false, false, 0,
@@ -2776,7 +2786,7 @@ run_chunk_gated_delta_rule_fwd_kernel_body_bv16(
                         params, last_chunk, last_t_begin, BT, last_idx, v_begin,
                         k_ptr, w_ptr, u_ptr, h_ptr, v_new_ptr, g_ptr, gk_ptr,
                         state_reg, v_tile, h_low_tile, w_lds_tile, k_lds_tile,
-                        BT, checkpoint);
+                        BT);
                 }
             } else {
                 if (nt >= 2) {
@@ -2786,7 +2796,7 @@ run_chunk_gated_delta_rule_fwd_kernel_body_bv16(
                         params, last_chunk, last_t_begin, last_valid_t,
                         last_idx, v_begin, k_ptr, w_ptr, u_ptr, h_ptr,
                         v_new_ptr, g_ptr, gk_ptr, state_reg, v_tile,
-                        h_low_tile, w_lds_tile, k_lds_tile, BT, checkpoint);
+                        h_low_tile, w_lds_tile, k_lds_tile, BT);
                 } else {
                     run_chunk_gated_delta_rule_fwd_chunk_bv16<
                         Kernel_traits, Params, false, true, false, false, 0,
@@ -2794,7 +2804,7 @@ run_chunk_gated_delta_rule_fwd_kernel_body_bv16(
                         params, last_chunk, last_t_begin, last_valid_t,
                         last_idx, v_begin, k_ptr, w_ptr, u_ptr, h_ptr,
                         v_new_ptr, g_ptr, gk_ptr, state_reg, v_tile,
-                        h_low_tile, w_lds_tile, k_lds_tile, BT, checkpoint);
+                        h_low_tile, w_lds_tile, k_lds_tile, BT);
                 }
             }
         }

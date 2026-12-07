@@ -62,38 +62,42 @@ resolve_fp32_checkpoint(const Params &params, const int i_nh)
     return target;
 }
 
-template <typename Traits, typename Params, int Slots>
+template <typename Traits, int Slots>
 __device__ __forceinline__ void
 export_fp32_checkpoint(
-    const Params &params,
     const CheckpointTarget &checkpoint,
     const int chunk,
     const int v_begin,
     const fla_f32x2 (&state)[Slots])
 {
     if constexpr (Traits::Store_checkpoint) {
+        static_assert(Slots * 4 == Traits::kBlockV,
+                      "checkpoint state slots must match kBlockV");
+        static_assert((Traits::kHeadDimK & 1) == 0,
+                      "checkpoint export assumes even kHeadDimK");
         if (chunk == checkpoint.chunk) {
             const int lane = threadIdx.x & 63;
             const int k = (threadIdx.x / 64) * 32 + (lane & 15) * 2;
+            const int v0 = v_begin + (lane >> 4);
+            float *row_base = checkpoint.destination +
+                static_cast<int64_t>(v0) * Traits::kHeadDimK + k;
+            typedef fla_f32x2 fla_f32x2_align4
+                __attribute__((__may_alias__, __aligned__(4)));
+            static_assert(alignof(fla_f32x2_align4) == alignof(float),
+                          "checkpoint pair store must not require 8-byte alignment");
 #pragma unroll
             for (int s = 0; s < Slots; ++s) {
-                const int v = v_begin + (lane >> 4) + s * 4;
-                if (v < params.V) {
-                    float *destination =
-                        checkpoint.destination + int64_t(v) * params.K + k;
-                    if constexpr (Traits::Checkpoint_pair_store) {
-                        // Padded rows need not preserve float2 alignment.
-                        if ((reinterpret_cast<uintptr_t>(destination) & 7) == 0) {
-                            *reinterpret_cast<fla_f32x2 *>(destination) = state[s];
-                        } else {
-                            destination[0] = state[s][0];
-                            destination[1] = state[s][1];
-                        }
-                    } else {
-                        destination[0] = state[s][0];
-                        destination[1] = state[s][1];
+                if constexpr ((Traits::kHeadDimV % Traits::kBlockV) != 0) {
+                    if (v0 + s * 4 >= Traits::kHeadDimV) {
+                        continue;
                     }
                 }
+                // Store f32x2 by value with 4-byte alignment so odd-padded row
+                // strides need no per-slot alignment branch while keeping
+                // state[s] as an unaddressed <2 x float> vector (preserving
+                // baseline FMA/pk_fma codegen and bit-exact outputs).
+                *reinterpret_cast<fla_f32x2_align4 *>(
+                    row_base + s * 4 * Traits::kHeadDimK) = state[s];
             }
             // Existing hand-scheduled VMEM age proofs assume the original
             // instruction stream. Drain the additional stores only at the

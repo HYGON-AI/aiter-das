@@ -54,8 +54,8 @@ vLLM/SGLang frontends.
   `checkpoint_state` slot before consuming that chunk and continues the
   recurrence in the same launch. `checkpoint_state` must be FP32
   `[rows, H, V, K]` with dense inner dimensions and non-overlapping outer row
-  stride (64-bit addressing supports >4 GiB spans; aligned addresses use paired
-  stores and unaligned padded strides fall back to scalar stores). Offsets and
+  stride (64-bit addressing supports >4 GiB spans and unaligned padded row
+  strides via 4-byte-aligned pair stores). Offsets and
   optional slot indices accept `int32` or `int64`; invalid offsets or
   out-of-range / null (`<= null_state_index` with `-1` or `0` ABI when
   indexed) slots leave destinations untouched, while unindexed dense row 0
