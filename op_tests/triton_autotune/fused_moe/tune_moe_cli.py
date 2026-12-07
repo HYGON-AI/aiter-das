@@ -11,7 +11,13 @@ import time
 from pathlib import Path
 
 
-VALID_DEVICE_NAMES = {"zd", "bmz", "nmz", "yy"}
+# CLI device name to the device_name used in MoE config filenames.
+DEVICE_STR_MAP = {
+    "K100_AI": "K100_AI",
+    "BW1000": "BW200",
+    "BW1100": "BW200B",
+    "K200_AI": "K200_AI",
+}
 VALID_TEST_TYPES = {
     "int4",
     "int8",
@@ -23,12 +29,6 @@ VALID_TEST_TYPES = {
     "bf16",
 }
 VALID_TP_VALUES = {1, 2, 4, 8}
-DEVICE_STR_MAP = {
-    "zd" : "K100_AI",
-    "bmz": "BW200",
-    "nmz": "BW200B",
-    "yy" : "K200_AI",
-}
 PRESET_CONFIGS: dict[str, dict[str, object]] = {
     "full": {
         "tp_list": "1,2,4,8",
@@ -534,7 +534,7 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="MoE autotune/training CLI (Python replacement for run_test_moe_training.sh)"
     )
-    parser.add_argument("device_name", choices=sorted(VALID_DEVICE_NAMES))
+    parser.add_argument("device_name", choices=sorted(DEVICE_STR_MAP))
     parser.add_argument("test_type", choices=sorted(VALID_TEST_TYPES))
     moe_group = parser.add_argument_group("核心 MoE 参数（常用）")
     runtime_group = parser.add_argument_group("运行与调度参数（高级）")

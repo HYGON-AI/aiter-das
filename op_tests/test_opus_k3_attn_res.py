@@ -58,7 +58,12 @@ K = OpusK3AttnResKernel
 
 
 def _running_on_perf_model() -> bool:
-    return os.getenv("GPU_CHIP", "").strip().lower() in {"sb", "nmz"}
+    return bool(os.getenv("GPU_CHIP", "").strip())
+
+
+def _is_gfx946() -> bool:
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return props.gcnArchName.split(":", 1)[0] == "gfx946"
 
 
 def _cli_kernel(text: str) -> OpusK3AttnResKernel | None:
@@ -86,7 +91,7 @@ def test_opus_k3_attn_res_public_export_and_selector() -> None:
 
 def test_opus_k3_attn_res_perf_model_smoke() -> None:
     """Exercise the public gfx946 path without unsupported PMD helper kernels."""
-    if not _running_on_perf_model():
+    if not (_running_on_perf_model() and _is_gfx946()):
         pytest.skip("Perf Model-only gfx946 smoke")
 
     hidden_size = 128
@@ -444,7 +449,7 @@ def test_opus_k3_attn_res_perf_model_aligned_cpu_reference(
     apply_output_norm: bool,
 ) -> None:
     """Validate gfx946 AlignedGeneral without GPU reference kernels."""
-    if not _running_on_perf_model():
+    if not (_running_on_perf_model() and _is_gfx946()):
         pytest.skip("Perf Model-only gfx946 CPU-reference matrix")
 
     torch.manual_seed(9460 + hidden_size + num_blocks)
@@ -695,6 +700,7 @@ def test_opus_k3_attn_res_matches_triton_and_torch(
             perf_model
             and num_tokens >= 320
             and kernel_id == K.ALIGNED_GENERAL
+            and _is_gfx946()
         )
         if known_pmd_output_failure:
             pytest.xfail(
@@ -774,7 +780,7 @@ def test_opus_k3_attn_res_fast_candidate(
     num_tokens: int, kernel_id: OpusK3AttnResKernel | int | None
 ) -> None:
     perf_model = _running_on_perf_model()
-    if perf_model and kernel_id not in (
+    if _is_gfx946() and kernel_id not in (
         None,
         K.AUTO,
         K.FALLBACK,
@@ -859,7 +865,12 @@ def test_opus_k3_attn_res_fast_candidate(
             actual, expected, atol=8e-2, rtol=3e-2
         )
     except AssertionError:
-        if perf_model and num_tokens >= 320 and kernel_id in (None, K.AUTO):
+        if (
+            perf_model
+            and num_tokens >= 320
+            and kernel_id in (None, K.AUTO)
+            and _is_gfx946()
+        ):
             pytest.xfail(
                 "PMD HEAD_1738 has an order-dependent large-grid AUTO fallback "
                 "output mismatch; the same case passes in the isolated fast group"

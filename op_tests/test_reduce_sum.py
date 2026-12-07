@@ -16,22 +16,13 @@ from aiter.test_common import benchmark, checkAllclose, run_perftest
 
 def _on_perf_model() -> bool:
     """PerfModel: torch profiler often yields empty device rows → us=0."""
-    return os.getenv("GPU_CHIP", "").strip().lower() in {"nmz", "sb", "bw"}
+    return bool(os.getenv("GPU_CHIP", "").strip())
 
 
 def _detect_arch() -> str:
-    """Mirror csrc detect_reduce_sum_arch (GPU_ARCHS / GPU_CHIP first)."""
-    archs = os.getenv("GPU_ARCHS", "").strip().lower()
-    if "gfx946" in archs:
-        return "gfx946"
-    if "gfx938" in archs or "gfx936" in archs:
-        return "gfx938"
-    chip = os.getenv("GPU_CHIP", "").strip().lower()
-    if chip == "sb":
-        return "gfx946"
-    if chip in {"nmz", "bw"}:
-        return "gfx938"
-    return "gfx938"
+    """Report the runtime architecture used by the kernel dispatch."""
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return props.gcnArchName.split(":", 1)[0]
 
 
 FULL_BATCH = [

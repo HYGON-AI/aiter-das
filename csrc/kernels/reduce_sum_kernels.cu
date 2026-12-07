@@ -15,7 +15,7 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <cstring>
+#include <string_view>
 #include <type_traits>
 
 #include <ATen/hip/HIPContext.h>
@@ -365,43 +365,14 @@ inline int pick_waves_per_block_gfx946(int64_t batch, int64_t dim, int override_
 }
 
 // ---------------------------------------------------------------------------
-// Arch detect (PerfModel: prefer GPU_ARCHS / GPU_CHIP over gcnArchName)
+// The input's device guard is active when querying the runtime architecture.
 // ---------------------------------------------------------------------------
 
 inline ReduceSumArch detect_reduce_sum_arch()
 {
-    if(const char* env = std::getenv("GPU_ARCHS"))
-    {
-        // Runtime should use a single arch; still scan the string.
-        if(std::strstr(env, "gfx946") != nullptr)
-        {
-            return ReduceSumArch::Gfx946;
-        }
-        if(std::strstr(env, "gfx938") != nullptr || std::strstr(env, "gfx936") != nullptr)
-        {
-            return ReduceSumArch::Gfx938;
-        }
-    }
-    if(const char* chip = std::getenv("GPU_CHIP"))
-    {
-        if(std::strcmp(chip, "sb") == 0)
-        {
-            return ReduceSumArch::Gfx946;
-        }
-        if(std::strcmp(chip, "nmz") == 0 || std::strcmp(chip, "bw") == 0)
-        {
-            return ReduceSumArch::Gfx938;
-        }
-    }
-    auto* props = at::cuda::getCurrentDeviceProperties();
-    if(props && props->gcnArchName)
-    {
-        if(std::strstr(props->gcnArchName, "gfx946") != nullptr)
-        {
-            return ReduceSumArch::Gfx946;
-        }
-    }
-    return ReduceSumArch::Gfx938;
+    const std::string_view arch = at::cuda::getCurrentDeviceProperties()->gcnArchName;
+    return arch.substr(0, arch.find(':')) == "gfx946" ? ReduceSumArch::Gfx946
+                                                       : ReduceSumArch::Gfx938;
 }
 
 inline int pick_waves_per_block(ReduceSumArch arch,
