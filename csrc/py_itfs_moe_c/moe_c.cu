@@ -13,9 +13,8 @@
 #pragma once
 #include "moe_w8a16_block_wise.h"
 #include "moe_w8a16_awq.h"
-#include "moe_w4a16.h"
-#include "moe_w4a16_2.h"
-#include "moe_w4a16_base.h"
+// Legacy AWQ W4A16 headers (moe_w4a16.h, moe_w4a16_2.h, moe_w4a16_base.h) are
+// retained in 936_938/ for historical reference only and excluded from builds.
 #include "moe_w8a8_block_wise.h"
 #include "moe_w8a8_block_wise_kernel2.h"
 #include "moe_w8a8_block_wise_fp8.h"
