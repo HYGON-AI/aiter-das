@@ -212,6 +212,41 @@ static void set_params_chunk_gated_delta_rule_fwd(
     params.chunk_offsets = chunk_offsets_d;
 }
 
+static int fla_parse_force_bv()
+{
+    const char *force_bv_env = std::getenv("AITER_FLA_FORCE_BV");
+    if (force_bv_env == nullptr || std::strcmp(force_bv_env, "auto") == 0 ||
+        std::strcmp(force_bv_env, "0") == 0) {
+        return 0;
+    }
+    if (std::strcmp(force_bv_env, "16") == 0) {
+        return 16;
+    }
+    if (std::strcmp(force_bv_env, "32") == 0) {
+        return 32;
+    }
+    if (std::strcmp(force_bv_env, "64") == 0) {
+        return 64;
+    }
+    if (std::strcmp(force_bv_env, "128") == 0) {
+        return 128;
+    }
+    TORCH_CHECK(false,
+                "AITER_FLA_FORCE_BV must be auto, 0, 16, 32, 64, or 128; got ",
+                force_bv_env);
+}
+
+template <typename DeviceProp>
+static int fla_select_bv16_or_bv32(const DeviceProp *props, int64_t p)
+{
+    const bool is_gfx92a_120 =
+        props != nullptr && props->multiProcessorCount == 120 &&
+        std::strncmp(props->gcnArchName, "gfx92a", 6) == 0;
+    // Measured boundary for 120-CU gfx92a; retain the gfx936 fallback.
+    const int bv32_threshold = is_gfx92a_120 ? 16 : 12;
+    return p < bv32_threshold ? 16 : 32;
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // run_chunk_gated_delta_rule_fwd
 //
@@ -236,24 +271,7 @@ void run_chunk_gated_delta_rule_fwd(
     // Development/A-B override. "auto" (or unset) uses the runtime selector;
     // 16/32 force the established paths; 64/128 require gfx938.
     // This is host-only and does not change the public Python ABI.
-    const char *force_bv_env = std::getenv("AITER_FLA_FORCE_BV");
-    int force_bv = 0;
-    if (force_bv_env != nullptr && std::strcmp(force_bv_env, "auto") != 0 &&
-        std::strcmp(force_bv_env, "0") != 0) {
-        if (std::strcmp(force_bv_env, "16") == 0) {
-            force_bv = 16;
-        } else if (std::strcmp(force_bv_env, "32") == 0) {
-            force_bv = 32;
-        } else if (std::strcmp(force_bv_env, "64") == 0) {
-            force_bv = 64;
-        } else if (std::strcmp(force_bv_env, "128") == 0) {
-            force_bv = 128;
-        } else {
-            TORCH_CHECK(false,
-                        "AITER_FLA_FORCE_BV must be auto, 0, 16, 32, 64, or 128; got ",
-                        force_bv_env);
-        }
-    }
+    const int force_bv = fla_parse_force_bv();
 
     // The device guard in the public wrapper has already selected k's device.
     const auto *props = at::cuda::getCurrentDeviceProperties();
@@ -267,13 +285,9 @@ void run_chunk_gated_delta_rule_fwd(
     int selected_bv = force_bv;
     if (selected_bv == 0) {
         const int64_t p = int64_t(params.N) * params.H;
-        const bool is_gfx92a_120 =
-            props != nullptr && props->multiProcessorCount == 120 &&
-            std::strncmp(props->gcnArchName, "gfx92a", 6) == 0;
-        // Measured boundary for 120-CU gfx92a; retain the gfx936 fallback.
-        const int bv32_threshold = is_gfx92a_120 ? 16 : 12;
-        selected_bv = wide_target_eligible && 2 * p >= 128 ? 64
-                    : (p < bv32_threshold ? 16 : 32);
+        selected_bv = wide_target_eligible && 2 * p >= 128
+            ? 64
+            : fla_select_bv16_or_bv32(props, p);
         if (wide_target_eligible && props->multiProcessorCount == 72) {
             selected_bv = fla_select_bv_gfx938_72(p);
         }
@@ -360,6 +374,50 @@ void run_chunk_gated_delta_rule_fwd(
     }
 }
 
+static void run_chunk_gated_delta_rule_fwd_checkpoint(
+    FLA_NAMESPACE::Checkpoint_delta_rule_params &params,
+    hipStream_t stream,
+    bool use_safe_exp)
+{
+    TORCH_CHECK(params.K == 128 && params.V == 128,
+                "chunk_gated_delta_rule_fwd: only headDimK==128 && headDimV==128 is supported");
+    TORCH_CHECK(!use_safe_exp,
+                "chunk_gated_delta_rule_fwd: FP32 checkpoint export is only supported on the vLLM path");
+
+    const auto exp_mode = params.use_exp2
+        ? FLA_NAMESPACE::ExpMode::Exp2
+        : FLA_NAMESPACE::ExpMode::Natural;
+
+    const int force_bv = fla_parse_force_bv();
+    TORCH_CHECK(force_bv != 64 && force_bv != 128,
+                "AITER_FLA_FORCE_BV=", force_bv,
+                " is not supported with FP32 checkpoint export; use 16 or 32");
+
+    const auto *props = at::cuda::getCurrentDeviceProperties();
+    const int64_t p = int64_t(params.N) * params.H;
+    const int selected_bv =
+        force_bv != 0 ? force_bv : fla_select_bv16_or_bv32(props, p);
+    const bool use_bv32 = (selected_bv == 32);
+
+    if (params.is_bf16) {
+        if (use_bv32) {
+            FLA_NAMESPACE::run_chunk_gated_delta_rule_fwd_bf16_state_fp32_bv32_checkpoint(
+                params, stream, exp_mode);
+        } else {
+            FLA_NAMESPACE::run_chunk_gated_delta_rule_fwd_bf16_state_fp32_bv16_checkpoint(
+                params, stream, exp_mode);
+        }
+    } else {
+        if (use_bv32) {
+            FLA_NAMESPACE::run_chunk_gated_delta_rule_fwd_fp16_state_fp32_bv32_checkpoint(
+                params, stream, exp_mode);
+        } else {
+            FLA_NAMESPACE::run_chunk_gated_delta_rule_fwd_fp16_state_fp32_bv16_checkpoint(
+                params, stream, exp_mode);
+        }
+    }
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // chunk_gated_delta_rule_fwd_*_hip_blockdim64 -- torch-facing entries.
 // Bound in csrc/pybind/fla_pybind.cu.
@@ -389,7 +447,11 @@ chunk_gated_delta_rule_fwd_common(
     bool const use_exp2,
     bool const transpose_state_layout,
     bool const inplace_final_state,
-    bool const use_safe_exp)
+    bool const use_safe_exp,
+    std::optional<at::Tensor> const &checkpoint_state = std::nullopt,
+    std::optional<at::Tensor> const &checkpoint_offsets = std::nullopt,
+    std::optional<at::Tensor> const &checkpoint_state_indices = std::nullopt,
+    int const null_state_index = -1)
 {
     // --- dtype checks ---
     const auto dtype = k.dtype();
@@ -413,6 +475,22 @@ chunk_gated_delta_rule_fwd_common(
     const bool is_varlen = cu_seqlens.has_value() && cu_seqlens.value().defined();
     const bool has_h0     = initial_state.has_value() && initial_state.value().defined();
     const bool has_h0_idx = initial_state_indices.has_value() && initial_state_indices.value().defined();
+    const bool has_cp_state   = checkpoint_state.has_value() && checkpoint_state.value().defined();
+    const bool has_cp_offsets = checkpoint_offsets.has_value() && checkpoint_offsets.value().defined();
+    const bool has_cp_indices = checkpoint_state_indices.has_value() && checkpoint_state_indices.value().defined();
+
+    TORCH_CHECK(has_cp_state == has_cp_offsets,
+                "checkpoint_state and checkpoint_offsets must be supplied together");
+    TORCH_CHECK(!has_cp_indices || has_cp_state,
+                "checkpoint_state_indices requires checkpoint_state and checkpoint_offsets");
+    TORCH_CHECK(null_state_index == -1 || null_state_index == 0,
+                "null_state_index must be -1 or 0; got ", null_state_index);
+    if (has_cp_state) {
+        TORCH_CHECK(!inplace_final_state,
+                    "FP32 checkpoint export is only supported on the vLLM path");
+        TORCH_CHECK(transpose_state_layout,
+                    "FP32 checkpoint export requires transpose_state_layout=true");
+    }
 
     // The kernel carries raw pointers and does not perform device switching.
     // Keep all optional tensors on k's device, then make the current HIP
@@ -442,6 +520,14 @@ chunk_gated_delta_rule_fwd_common(
     }
     if (chunk_offsets.has_value() && chunk_offsets.value().defined()) {
         check_same_device(k, chunk_offsets.value(), "chunk_offsets");
+    }
+    if (has_cp_state) {
+        check_same_device(k, checkpoint_state.value(), "checkpoint_state");
+        check_same_device(k, checkpoint_offsets.value(), "checkpoint_offsets");
+        if (has_cp_indices) {
+            check_same_device(k, checkpoint_state_indices.value(),
+                              "checkpoint_state_indices");
+        }
     }
 
     if (inplace_final_state) {
@@ -539,6 +625,9 @@ chunk_gated_delta_rule_fwd_common(
         N    = cu.size(0) - 1;
         NT   = int(indices.size(0));
         max_seqlen = T;
+        TORCH_CHECK(offsets.numel() == N || offsets.numel() == N + 1,
+                    "chunk_offsets must have length N=", N, " or N+1=", N + 1,
+                    "; got ", offsets.numel());
 
         if (packed) {
             CHECK_SHAPE(k, T, Hg, Kdim);
@@ -628,6 +717,47 @@ chunk_gated_delta_rule_fwd_common(
 #endif
     }
 
+    if (has_cp_state) {
+        const auto &cp_state = checkpoint_state.value();
+        const auto &cp_offsets = checkpoint_offsets.value();
+        CHECK_DEVICE(cp_state);
+        CHECK_DEVICE(cp_offsets);
+        TORCH_CHECK(cp_state.dtype() == torch::kFloat32,
+                    "checkpoint_state must be float32");
+        TORCH_CHECK(cp_state.dim() == 4 && cp_state.size(1) == H &&
+                        cp_state.size(2) == Vdim && cp_state.size(3) == Kdim,
+                    "checkpoint_state must have shape (rows, H, V, K) = (*, ",
+                    H, ", ", Vdim, ", ", Kdim, "); got ", cp_state.sizes());
+        const int64_t row_elems = int64_t(H) * Vdim * Kdim;
+        TORCH_CHECK(cp_state.stride(3) == 1 && cp_state.stride(2) == Kdim &&
+                        cp_state.stride(1) == int64_t(Vdim) * Kdim &&
+                        cp_state.stride(0) >= row_elems,
+                    "checkpoint_state must have dense inner (H, V, K) dimensions "
+                    "and non-overlapping rows; got strides ", cp_state.strides());
+        TORCH_CHECK(cp_offsets.scalar_type() == at::kInt ||
+                        cp_offsets.scalar_type() == at::kLong,
+                    "checkpoint_offsets must be int32 or int64");
+        TORCH_CHECK(cp_offsets.dim() == 1 && cp_offsets.stride(0) == 1 &&
+                        cp_offsets.numel() == N,
+                    "checkpoint_offsets must be a contiguous 1D tensor of length N=",
+                    N, "; got shape ", cp_offsets.sizes());
+        if (has_cp_indices) {
+            const auto &cp_indices = checkpoint_state_indices.value();
+            CHECK_DEVICE(cp_indices);
+            TORCH_CHECK(cp_indices.scalar_type() == at::kInt ||
+                            cp_indices.scalar_type() == at::kLong,
+                        "checkpoint_state_indices must be int32 or int64");
+            TORCH_CHECK(cp_indices.dim() == 1 && cp_indices.stride(0) == 1 &&
+                            cp_indices.numel() == N,
+                        "checkpoint_state_indices must be a contiguous 1D tensor of length N=",
+                        N, "; got shape ", cp_indices.sizes());
+        } else {
+            TORCH_CHECK(cp_state.size(0) == N,
+                        "unindexed checkpoint_state must have N=", N,
+                        " rows; got ", cp_state.size(0));
+        }
+    }
+
     // --- allocate outputs ---
     // h shape: (B, NT, H, V, K) -- always V-then-K to match the triton kernel.
     at::Tensor h = torch::empty({B, NT, H, Vdim, Kdim}, k.options());
@@ -665,22 +795,49 @@ chunk_gated_delta_rule_fwd_common(
     }
 
     // --- fill params (SGLang final_state already aliases initial_state) ---
-    FLA_NAMESPACE::Delta_rule_params params;
-    set_params_chunk_gated_delta_rule_fwd(
-        params,
-        /*dims*/         B, max_seqlen, H, Hg, Kdim, Vdim, chunk_size, NT, N, state_rows,
-        /*inputs*/       k, w, u, g, gk,
-        /*outputs*/      h, v_new, final_state,
-        /*state*/        initial_state, initial_state_indices,
-        /*varlen ptrs*/  cu_seqlens_d, chunk_offsets_d,
-        /*flags*/        is_varlen, index_is_int64, is_bf16,
-                         /*store_final_state*/ store_final_state,
-                         save_new_value, use_exp2,
-                         transpose_state_layout);
-
-    // --- launch ---
     const hipStream_t stream = at::hip::getCurrentHIPStream();
-    run_chunk_gated_delta_rule_fwd(params, stream, use_safe_exp, state_is_bf16);
+    if (has_cp_state) {
+        FLA_NAMESPACE::Checkpoint_delta_rule_params params{};
+        set_params_chunk_gated_delta_rule_fwd(
+            params,
+            /*dims*/         B, max_seqlen, H, Hg, Kdim, Vdim, chunk_size, NT, N, state_rows,
+            /*inputs*/       k, w, u, g, gk,
+            /*outputs*/      h, v_new, final_state,
+            /*state*/        initial_state, initial_state_indices,
+            /*varlen ptrs*/  cu_seqlens_d, chunk_offsets_d,
+            /*flags*/        is_varlen, index_is_int64, is_bf16,
+                             /*store_final_state*/ store_final_state,
+                             save_new_value, use_exp2,
+                             transpose_state_layout);
+        const auto &cp_state = checkpoint_state.value();
+        const auto &cp_offsets = checkpoint_offsets.value();
+        params.checkpoint_state      = cp_state.data_ptr<float>();
+        params.checkpoint_offsets    = cp_offsets.data_ptr();
+        params.checkpoint_indices    = has_cp_indices
+            ? checkpoint_state_indices.value().data_ptr()
+            : nullptr;
+        params.checkpoint_stride     = cp_state.stride(0);
+        params.checkpoint_rows       = cp_state.size(0);
+        params.checkpoint_offset_i64 = (cp_offsets.scalar_type() == at::kLong);
+        params.checkpoint_index_i64  = has_cp_indices &&
+            (checkpoint_state_indices.value().scalar_type() == at::kLong);
+        params.null_state_index      = null_state_index;
+        run_chunk_gated_delta_rule_fwd_checkpoint(params, stream, use_safe_exp);
+    } else {
+        FLA_NAMESPACE::Delta_rule_params params;
+        set_params_chunk_gated_delta_rule_fwd(
+            params,
+            /*dims*/         B, max_seqlen, H, Hg, Kdim, Vdim, chunk_size, NT, N, state_rows,
+            /*inputs*/       k, w, u, g, gk,
+            /*outputs*/      h, v_new, final_state,
+            /*state*/        initial_state, initial_state_indices,
+            /*varlen ptrs*/  cu_seqlens_d, chunk_offsets_d,
+            /*flags*/        is_varlen, index_is_int64, is_bf16,
+                             /*store_final_state*/ store_final_state,
+                             save_new_value, use_exp2,
+                             transpose_state_layout);
+        run_chunk_gated_delta_rule_fwd(params, stream, use_safe_exp, state_is_bf16);
+    }
 
     // Return {h, v_new} -- matches triton's chunk_gated_delta_rule_fwd_h. When
     // save_new_value is false, v_new is a {0}-sized placeholder so each public
@@ -711,13 +868,19 @@ chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(
     std::optional<at::Tensor> const &chunk_indices,
     std::optional<at::Tensor> const &chunk_offsets,
     bool const use_exp2,
-    bool const transpose_state_layout)
+    bool const transpose_state_layout,
+    std::optional<at::Tensor> const &checkpoint_state,
+    std::optional<at::Tensor> const &checkpoint_offsets,
+    std::optional<at::Tensor> const &checkpoint_state_indices,
+    int const null_state_index)
 {
     return chunk_gated_delta_rule_fwd_common(
         k, w, u, g, gk, initial_state, initial_state_indices,
         output_final_state, chunk_size, save_new_value, cu_seqlens,
         chunk_indices, chunk_offsets, use_exp2, transpose_state_layout,
-        /*inplace_final_state*/ false, /*use_safe_exp*/ false);
+        /*inplace_final_state*/ false, /*use_safe_exp*/ false,
+        checkpoint_state, checkpoint_offsets, checkpoint_state_indices,
+        null_state_index);
 }
 
 std::vector<at::Tensor>
@@ -771,12 +934,18 @@ chunk_gated_delta_rule_fwd(
     std::optional<at::Tensor> const &chunk_indices,
     std::optional<at::Tensor> const &chunk_offsets,
     bool const use_exp2,
-    bool const transpose_state_layout)
+    bool const transpose_state_layout,
+    std::optional<at::Tensor> const &checkpoint_state,
+    std::optional<at::Tensor> const &checkpoint_offsets,
+    std::optional<at::Tensor> const &checkpoint_state_indices,
+    int const null_state_index)
 {
     return chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(
         k, w, u, g, gk, initial_state, initial_state_indices,
         output_final_state, chunk_size, save_new_value, cu_seqlens,
-        chunk_indices, chunk_offsets, use_exp2, transpose_state_layout);
+        chunk_indices, chunk_offsets, use_exp2, transpose_state_layout,
+        checkpoint_state, checkpoint_offsets, checkpoint_state_indices,
+        null_state_index);
 }
 
 std::vector<at::Tensor>

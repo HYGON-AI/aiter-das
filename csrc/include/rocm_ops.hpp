@@ -598,7 +598,11 @@ namespace py = pybind11;
           py::arg("save_new_value") = true, py::arg("cu_seqlens") = std::nullopt,             \
           py::arg("chunk_indices") = std::nullopt,                                             \
           py::arg("chunk_offsets") = std::nullopt, py::arg("use_exp2") = false,               \
-          py::arg("transpose_state_layout") = true);                                           \
+          py::arg("transpose_state_layout") = true,                                            \
+          py::arg("checkpoint_state") = std::nullopt,                                          \
+          py::arg("checkpoint_offsets") = std::nullopt,                                        \
+          py::arg("checkpoint_state_indices") = std::nullopt,                                  \
+          py::arg("null_state_index") = -1);                                                   \
                                                                                                 \
     m.def("chunk_gated_delta_rule_fwd_sglang_hip_blockdim64",                                  \
           &aiter::native::chunk_gated_delta_rule_fwd_sglang,                                    \
@@ -622,7 +626,11 @@ namespace py = pybind11;
           py::arg("save_new_value") = true, py::arg("cu_seqlens") = std::nullopt,             \
           py::arg("chunk_indices") = std::nullopt,                                             \
           py::arg("chunk_offsets") = std::nullopt, py::arg("use_exp2") = false,               \
-          py::arg("transpose_state_layout") = true);                                           \
+          py::arg("transpose_state_layout") = true,                                            \
+          py::arg("checkpoint_state") = std::nullopt,                                          \
+          py::arg("checkpoint_offsets") = std::nullopt,                                        \
+          py::arg("checkpoint_state_indices") = std::nullopt,                                  \
+          py::arg("null_state_index") = -1);                                                   \
                                                                                                 \
     m.def("chunk_gated_delta_rule_fwd_sglang",                                                \
           &aiter::native::chunk_gated_delta_rule_fwd_sglang,                                   \

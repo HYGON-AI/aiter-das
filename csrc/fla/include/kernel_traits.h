@@ -33,7 +33,9 @@ template <
     typename VarlenIndexT_ = int32_t,
     typename elem_type = ck_tile::fp16_t,
     typename state_type = float,
-    typename accm_type = ck_tile::fp32_t>
+    typename accm_type = ck_tile::fp32_t,
+    bool Store_checkpoint_ = false,
+    bool Checkpoint_full_barrier_ = true>
 struct chunk_gated_delta_rule_fwd_traits
 {
     using Element      = elem_type;
@@ -57,6 +59,8 @@ struct chunk_gated_delta_rule_fwd_traits
     constexpr static bool Use_safe_exp              = Exp_mode == ExpMode::SafeNatural;
     constexpr static bool Transpose_state           = Transpose_state_;
     constexpr static bool Is_varlen                 = Is_varlen_;
+    constexpr static bool Store_checkpoint          = Store_checkpoint_;
+    constexpr static bool Checkpoint_full_barrier   = Checkpoint_full_barrier_;
 
     // --- head dims ---
     constexpr static int kHeadDimK = kHeadDimK_;

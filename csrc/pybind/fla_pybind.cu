@@ -30,7 +30,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("chunk_indices")         = std::nullopt,
           py::arg("chunk_offsets")         = std::nullopt,
           py::arg("use_exp2")              = false,
-          py::arg("transpose_state_layout") = true);
+          py::arg("transpose_state_layout") = true,
+          py::arg("checkpoint_state")      = std::nullopt,
+          py::arg("checkpoint_offsets")    = std::nullopt,
+          py::arg("checkpoint_state_indices") = std::nullopt,
+          py::arg("null_state_index")      = -1);
 
     m.def("chunk_gated_delta_rule_fwd_sglang_hip_blockdim64",
           &chunk_gated_delta_rule_fwd_sglang_hip_blockdim64,
@@ -66,7 +70,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("chunk_indices")         = std::nullopt,
           py::arg("chunk_offsets")         = std::nullopt,
           py::arg("use_exp2")              = false,
-          py::arg("transpose_state_layout") = true);
+          py::arg("transpose_state_layout") = true,
+          py::arg("checkpoint_state")      = std::nullopt,
+          py::arg("checkpoint_offsets")    = std::nullopt,
+          py::arg("checkpoint_state_indices") = std::nullopt,
+          py::arg("null_state_index")      = -1);
 
     m.def("chunk_gated_delta_rule_fwd_sglang",
           &chunk_gated_delta_rule_fwd_sglang,

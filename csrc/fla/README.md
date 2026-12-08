@@ -41,9 +41,28 @@ vLLM/SGLang frontends.
   state layout. Unset and `0` use auto. Captured graphs retain the BV chosen
   during capture.
 - Optional inputs covered by dispatch: `g`, `gk`, `initial_state`,
-  `initial_state_indices`, `cu_seqlens`, `chunk_indices`, `chunk_offsets`.
+  `initial_state_indices`, `cu_seqlens`, `chunk_indices`, `chunk_offsets`,
+  plus vLLM-path FP32 internal checkpoint parameters (`checkpoint_state`,
+  `checkpoint_offsets`, `checkpoint_state_indices`, `null_state_index`).
   Prefer the upper framework to prepare/cache `chunk_indices` and
-  `chunk_offsets` for varlen.
+  `chunk_offsets` for varlen. Both `[N]` and vLLM `[N+1]` `chunk_offsets`
+  formats are accepted without copying or GPU-to-CPU synchronization.
+- Optional FP32 internal checkpoint export (vLLM path, `K=V=128`, `BT=64`,
+  `transpose_state_layout=True`, BV16/BV32): each sequence may specify one
+  strictly interior 64-token-aligned relative offset in `(0, seqlen)`. The
+  kernel writes the FP32 accumulator registers directly into the target
+  `checkpoint_state` slot before consuming that chunk and continues the
+  recurrence in the same launch. `checkpoint_state` must be FP32
+  `[rows, H, V, K]` with dense inner dimensions and non-overlapping outer row
+  stride (64-bit addressing supports >4 GiB spans and unaligned padded row
+  strides via 4-byte-aligned pair stores). Offsets and
+  optional slot indices accept `int32` or `int64`; invalid offsets or
+  out-of-range / null (`<= null_state_index` with `-1` or `0` ABI when
+  indexed) slots leave destinations untouched, while unindexed dense row 0
+  remains valid. Callers must guarantee distinct writable checkpoint slots
+  that do not alias active initial/final state rows. Non-checkpoint calls keep
+  the original `Delta_rule_params` ABI and non-checkpoint instance TUs
+  untouched.
 - Gate tensors `g` and `gk` must be fp32.
 - BV128 assigns 32 value channels to each wave and keeps recurrent FP32
   state in registers. Its 32 KiB LDS is split between K (16 KiB) and shared
@@ -121,6 +140,7 @@ Run from the repository root in the DTK/HIP environment. The first run builds
 ```bash
 PYTHONPATH=. pytest -q op_tests/test_chunk_gated_hip_vllm.py
 PYTHONPATH=. pytest -q op_tests/test_chunk_gated_hip_sglang.py
+PYTHONPATH=. pytest -q op_tests/test_chunk_gated_hip_checkpoint.py
 ```
 
 ## Triton-to-HIP API Mapping
