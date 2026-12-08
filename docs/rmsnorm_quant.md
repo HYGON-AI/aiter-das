@@ -262,7 +262,6 @@ native 入口编入 `module_rmsnorm_quant`，首次调用时 JIT 编译。
 
 | 项目 | gfx936 | gfx938 |
 |---|---|---|
-| 产品型号 | BW1000 64G | BW1100 |
 | 计算单元（CU）数 | 80 | 64 |
 | PyTorch | 2.11.0 | 2.11.0 |
 | AITER 编译 | JIT，DTK 26.04（clang 18） | JIT，DTK 26.10（clang 22） |
@@ -384,7 +383,7 @@ gfx936 的 BF16 结果正确是本次的一个关键确认点：该架构是 cla
 | 源码基线 | commit `c7e01755`（L1 合入后的 main） |
 | 上游参考 | `csrc/kernels/rmsnorm_quant_kernels.cu`（732 行） |
 | 功能验证 | 2026-11-09，gfx938 192/192、gfx936 96/96 PASS |
-| 性能数据采集 | 2026-11-09，BW1000 64G / gfx936 与 BW1100 / gfx938，均为空闲整卡 |
+| 性能数据采集 | 2026-11-09，gfx936 与 gfx938，均为空闲整卡 |
 
 - [Python 接口](../aiter/ops/rmsnorm.py)
 - [native kernel 实现](../csrc/kernels/rmsnorm_quant_kernels.cu)

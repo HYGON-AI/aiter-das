@@ -21,7 +21,7 @@ by ``vllm.model_executor.layers.fused_moe.fused_moe.get_moe_configs``.
 These are **not** AITER kernel configs.  AITER's production Triton MoE backend
 delegates execution to BOLTOPS, whose tables are keyed by
 ``E,N,K,topk,arch`` (see ``boltops.fused_moe.triton.moe_config_utils``); the
-in-tree ``aiter.ops.triton`` MoE configs are keyed by ``device_name=BW200*``.
+in-tree ``aiter.ops.triton`` MoE configs are keyed by a backend-specific ``device_name``.
 Moving the tile values across those schemas would silently change their
 meaning, so this package keeps the vLLM schema and only owns the data plus the
 filename/nearest-M contract.

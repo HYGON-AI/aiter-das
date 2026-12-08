@@ -62,7 +62,7 @@ indices = topk_per_row_decode(logits, next_n, seq_lens)  # [8, 2048]
 
 | 测试配置 | gfx936 | gfx938 |
 |---|---|---|
-| 设备 / CU 数 | BW1000 64G / 80 | BW1100 / 72 |
+| CU 数 | 80 | 72 |
 | PyTorch / HIP | 2.11.0 / 6.3.26113 | 同左 |
 | aicc | Clang 18，`bd8aa66b` | Clang 18，`5f9d5e50` |
 | hipcc | Clang 17，`ff5bf917` | 同左 |

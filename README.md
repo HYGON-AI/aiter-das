@@ -63,7 +63,7 @@ stay in `op_tests/ci_tests/`. The pipeline mirrors the previous GitLab stages:
 |---|---|---|
 | `quality-gate` | `quality-gate.yml` (organization `HYGON-AI/quality-gate`) | its own pool |
 | `build` | `ci.yml` → `build`, torch 2.11.0 / 2.13.0 | `hygon-build` |
-| `test` | `ci.yml` → `test`, BW1100 / BW1000 × torch 2.11.0 / 2.13.0 | `hygon-bw1100-4card`, `hygon-bw1000-4card` |
+| `test` | `ci.yml` → `test`, gfx938 / gfx936 × torch 2.11.0 / 2.13.0 | 4-card HCU runners (see the `test` matrix in `ci.yml`) |
 | `publish` | `publish.yml`, on push to `main` | `hygon-build` |
 
 Build and test jobs run inside
@@ -116,7 +116,7 @@ no token is needed to fetch them.
 
 ### Local reproduction
 
-On a BW1100/BW1000 host, inside the same DTK container, the CI steps run by
+On a gfx938 or gfx936 host, inside the same DTK container, the CI steps run by
 hand:
 
 ```bash
@@ -135,7 +135,7 @@ optest --op_name aiter --test_mode all --test_dir "$PWD"
 ## Aoubt the environment variable
 1. 'AITER_LOG_MORE': log more info about aiter internal process,params, etc.
 2. 'AITER_LOG_OP_PARAM': log the params for special interface, such as 'aiter_moe'.
-3. `AITER_CODE_OBJECT_VERSION`: optional HIP code-object version (`4`, `5`, or `6`). It is also propagated to CK subprocesses and participates in the JIT cache key. The default is unset so existing ROCm environments keep their compiler default. The current yy-87 ROCm 7.2/gfx92a debug environment requires `AITER_CODE_OBJECT_VERSION=5`; this is an environment workaround, not a claim that the default/COV6 loader path is supported.
+3. `AITER_CODE_OBJECT_VERSION`: optional HIP code-object version (`4`, `5`, or `6`). It is also propagated to CK subprocesses and participates in the JIT cache key. The default is unset so existing ROCm environments keep their compiler default. The tested ROCm 7.2/gfx92a environment requires `AITER_CODE_OBJECT_VERSION=5`; this is an environment workaround, not a claim that the default/COV6 loader path is supported.
 
 
 ## Run operators supported by aiter

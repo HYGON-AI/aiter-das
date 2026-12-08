@@ -190,7 +190,6 @@ native 入口编入 `module_dsv4_rotate_quant`，首次调用时 JIT 编译。
 
 | 项目 | gfx936 | gfx938 |
 |---|---|---|
-| 产品型号 | BW1000 64G | BW1100 |
 | 计算单元（CU）数 | 80 | 64 |
 | PyTorch | 2.11.0 | 2.11.0 |
 | AITER 编译 | JIT，DTK 26.04（clang 18） | JIT，DTK 26.10（clang 22） |
@@ -262,7 +261,7 @@ gfx936 的 BF16 结果正确是关键确认点：该架构 clang 18 下 `bf16_t`
 | 源码基线 | commit `c7e01755`（L1 合入后的 main） |
 | 上游参考 | `csrc/kernels/dsv4_rotate_quant.cu`（1544 行，移植后约 600 行） |
 | 功能验证 | 2026-11-09，gfx938 48/48、gfx936 36/36 PASS |
-| 性能数据采集 | 2026-11-09，BW1000 64G / gfx936 与 BW1100 / gfx938，均为空闲整卡 |
+| 性能数据采集 | 2026-11-09，gfx936 与 gfx938，均为空闲整卡 |
 
 - [Python 接口](../aiter/ops/quant.py)
 - [native kernel 实现](../csrc/kernels/dsv4_rotate_quant.cu)

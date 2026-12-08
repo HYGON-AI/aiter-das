@@ -161,7 +161,7 @@ Triton 文件例如 `E=4,N=128,K=256,topk=2,arch=gfx936,dtype=int8_w8a8.json` �
 
 以下为开发期间的验证记录。纯标准库回归测试脚本单独保存，不随本目录提交；统一入口的调优和精度验证功能不依赖这些测试脚本。
 
-本轮 GPU 回归在 gfx936/bmz 的 `zxw_vllm_0810` 与 gfx938/TJ-yeleng-176.252 的 `zxw_vllm_0901` 中执行，全部使用系统安装的 Triton/BoltOPs。下表为 FP16/BF16、M=17 的 smoke 调优及公开 API 回读；除特别注明，I=128、D=256、E=4、topk=2。
+本轮 GPU 回归分别在 gfx936 和 gfx938 容器中执行，全部使用系统安装的 Triton/BoltOPs。下表为 FP16/BF16、M=17 的 smoke 调优及公开 API 回读；除特别注明，I=128、D=256、E=4、topk=2。
 
 | 范围 | gfx936 | gfx938 |
 |---|---|---|

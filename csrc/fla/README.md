@@ -32,7 +32,7 @@ vLLM/SGLang frontends.
   gfx936 retains P<12: BV16, P>=12: BV32. On 120-CU gfx92a, the measured
   boundary is P<16: BV16, P>=16: BV32. Other untuned CU configurations retain
   the established fallback. With V=128, BV16/32 launch `8P/4P` CTAs.
-  Paired GPU-graph benchmarks on an idle 120-CU K200_AI, covering FP16/BF16,
+  Paired GPU-graph benchmarks on an idle 120-CU gfx92a device, covering FP16/BF16,
   padded/varlen inputs, and G-only vLLM/SGLang calls, favor the P=16 boundary.
   This is a single-threshold heuristic: long sequences at large P can favor
   BV16 again, so fixed workloads can still use the force override below.

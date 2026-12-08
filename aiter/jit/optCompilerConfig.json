@@ -275,6 +275,8 @@
             "f'{AITER_CSRC_DIR}/py_itfs_ck/grouped_gemm_kernels.cu'",
             "f'{AITER_CSRC_DIR}/py_itfs_ck/grouped_gemm_dispatch.cu'",
             "f'{CK_DIR}/example_hcu/ck_tile/19_grouped_gemm/grouped_gemm_device_args.cpp'",
+            "f'{CK_DIR}/example_hcu/ck_tile/19_grouped_gemm/providers/grouped_gemm_bf16_tn_fp32_transposed_accumulate.cu'",
+            "f'{CK_DIR}/example_hcu/ck_tile/19_grouped_gemm/providers/grouped_gemm_fp16_tn_fp32_transposed_accumulate.cu'",
             "f'{CK_DIR}/example_hcu/ck_tile/19_grouped_gemm/instances/grouped_gemm_fp16.cpp'",
             "f'{CK_DIR}/example_hcu/ck_tile/19_grouped_gemm/instances/grouped_gemm_bf16.cpp'",
             "f'{CK_DIR}/example_hcu/ck_tile/19_grouped_gemm/instances/grouped_gemm_gfx936_fp16.cpp'",

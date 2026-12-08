@@ -9,7 +9,7 @@
 namespace opus_paged_mqa {
 
 // gfx946 IDs 4/5 retain the gfx938 ID2/3 Opus pipeline with independent
-// dispatch. A/B on Shaobo PMD requires 8-byte LDS row alignment for load<8>:
+// dispatch. A/B on the gfx946 Perf Model requires 8-byte LDS row alignment for load<8>:
 // BK+4 produces unaligned ds_read2_b64 for odd rows; BK+8 is aligned.
 // Keep four-byte global loads for the public 132-byte packed cache stride.
 // Tuned N64 path: DPP head reduction and complete invalid-tail ownership.

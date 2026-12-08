@@ -7,7 +7,7 @@
 | 后端 | `expert_map[g]` | 过滤发生的位置 |
 | --- | --- | --- |
 | ASM | 本 rank 拥有全局专家 `g` 时为 `1`，否则为 `0` | CK 排序过滤远端专家，并按全局 ID 升序压紧本地专家编号。最终 top-k 求和也使用同一张 mask。 |
-| Triton | 本地权重槽号 `0..E_local-1`，远端为 `-1` | `aiter_moe` 将映射交给 BoltOPs Triton `fused_experts_impl`。bmz 和 nmz-2 所用的 BoltOPs 在 EP 分支执行 `expert_map >= 0` 后做 CK 排序，本地权重按全局 ID 升序摆放。`0` 是有效槽号。 |
+| Triton | 本地权重槽号 `0..E_local-1`，远端为 `-1` | `aiter_moe` 将映射交给 BoltOPs Triton `fused_experts_impl`。gfx936 和 gfx938 测试环境所用的 BoltOPs 在 EP 分支执行 `expert_map >= 0` 后做 CK 排序，本地权重按全局 ID 升序摆放。`0` 是有效槽号。 |
 | MoE-C（`moe_align` 路径） | 本地权重槽号 `0..E_local-1`，远端为 `-1` | 按全局专家排序、补齐，再用 `expert_map[expert_ids]` 映射 block 的专家 ID。由匹配的 GEMM 处理 `-1`，并确保其输出槽为零。 |
 
 源码见 [统一入口](../../aiter/moe.py#L753)、[ASM mask 与压紧规则](../../aiter/fused_moe_asm_wna16.py#L38)、[Triton 分发](../../aiter/moe.py#L969) 和 [MoE-C 对齐](../../aiter/fused_moe_c.py#L1463)。

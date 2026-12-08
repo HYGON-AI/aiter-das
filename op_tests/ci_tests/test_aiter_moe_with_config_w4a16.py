@@ -26,6 +26,7 @@ from aiter.test_common import checkAllclose, perftest
 from aiter.moe import (
     get_aiter_moe_config,
     aiter_moe,
+    aiter_moe_shfl_weight,
     aiter_moe_shfl_scale,
     MoeSolutionType,
     MoeQuantType,
@@ -154,12 +155,8 @@ def prepare_w4a16_inputs(m, k, n, e, topk, group_size, has_zp, dtype,
         if has_zp and w_zp is not None:
             w_zp[expert_id] = qzeros
 
-    # Both backends consume the canonical packed W4A16 weights.  Their qzero
-    # layouts differ, so only the backend-specific qzero tensors above vary.
-    # MOE_C scale permutation is applied after config selection below, matching
-    # compare.py and the config's need_shuffle_scale flag.
-    w1_qweight_final = w1_qweight
-    w2_qweight_final = w2_qweight
+    if config.need_shuffle:
+        w1_qweight, w2_qweight = aiter_moe_shfl_weight(w1_qweight, w2_qweight, config)
 
     topk_weights, topk_ids = fused_topk(input_tensor, score, topk, True)
 
@@ -167,8 +164,8 @@ def prepare_w4a16_inputs(m, k, n, e, topk, group_size, has_zp, dtype,
         "input": input_tensor,
         "w1_ref": w1_ref,
         "w2_ref": w2_ref,
-        "w1_qweight": w1_qweight_final,
-        "w2_qweight": w2_qweight_final,
+        "w1_qweight": w1_qweight,
+        "w2_qweight": w2_qweight,
         "w1_scales": w1_scales,
         "w2_scales": w2_scales,
         "w1_qzeros": w1_qzeros,

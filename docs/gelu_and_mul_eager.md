@@ -104,7 +104,7 @@ ModernBERT 端到端评分验证需要原始模型和输入语料，不能由算
 源码基线为 `a400373fa36b721a5f5a1815ac8d093ee71c9481` 加上本次修改。
 两台服务器均使用容器 `zxw_vllm_0922`、PyTorch 2.11.0、
 Torch HIP 6.3.26113、DTK 26.04 和 AICC/Clang 18.0.0。
-实际设备分别为 bmz 上的 gfx936 和 TJ-yeleng-176.252 上的 gfx938，
+测试架构分别为 gfx936 和 gfx938，
 均使用物理 GPU 0。验证使用独立的源码和 JIT 目录，未替换容器中预装的软件包。
 
 两个架构均通过 **159/159 项回归**，包括 FP16/BF16 的全部 65,536 种输入编码、
@@ -154,8 +154,8 @@ trace/PMC 用于核对调度和资源，上表性能采用未插桩的 GPU 事�
 
 原始材料位于 `hygon_tmp/gelu_small_20261016/`：
 
-- `bmz_final_v5/final_v5/`、`tj_final_v5/final_v5/`：当前源码的 pytest、设备 ISA。
-- `bmz_final_v6/final_v6/`、`tj_final_v6/final_v6/`：本文采用的性能 JSON、全部样本、
+- 两种架构的 pytest 结果和设备 ISA。
+- 本文采用的性能 JSON、全部样本、
   CV/P95/max、实际加载的模块路径/哈希，以及运行前后 1,684 个源码文件的哈希校验。
-- `bmz_profile_final_v2/`、`tj_profile_final_v2/`：当前实现的有效 hipprof trace 和 PMC 数据。
+- 当前实现的有效 hipprof trace 和 PMC 数据。
 - `final_audit.json`：测试数量、源码一致性、设备指令检查及性能摘要。

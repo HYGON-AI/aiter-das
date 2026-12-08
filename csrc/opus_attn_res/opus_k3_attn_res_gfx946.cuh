@@ -2,9 +2,9 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #pragma once
 
-// gfx946 / Shaobo-specific correctness adaptations for Opus K3 AttnRes.
+// gfx946-specific correctness adaptations for Opus K3 AttnRes.
 //
-// Keep this helper separate from the gfx936 production kernel. The Shaobo Perf
+// Keep this helper separate from the gfx936 production kernel. The gfx946 Perf
 // Model exposed incorrect output when the generic conditional C++ BF16 RNE
 // conversion was lowered inside the large AlignedGeneral template. The Opus
 // number<3> path preserves RNE semantics with an explicit, already-supported

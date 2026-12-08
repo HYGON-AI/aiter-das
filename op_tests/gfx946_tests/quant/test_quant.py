@@ -4,7 +4,7 @@
 # per_token_quant_hip、static_per_tensor_quant。测试只依赖已安装的 AITER、
 # Torch 和标准库；每例与 CPU 参考比较，预分配缓冲区另检查输出及 scale 保护区。
 #
-# 在 bmz-perf_model 的 zxw_model_8585 容器中，先编译 gfx946 的
+# 在 Perf Model 容器中，先编译 gfx946 的
 # module_quant 和 module_cpp_api，并确认使用的是预期的 AITER 源码和缓存：
 #   cd /path/to/aiter  # 按实际源码根目录修改
 #   export GPU_ARCHS=gfx946 PMD_PATH=/opt/rocm/pmd

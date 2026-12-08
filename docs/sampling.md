@@ -222,7 +222,7 @@ python -B op_tests/test_sampling.py --ops top_k joint rng --batch 128 --vocab 13
 
 首次调用经 `aiter/jit` 的 `module_sampling` JIT 编译（源文件见尾节链接），本容器 DTK 26.04 环境首次构建约 56 s，构建完成后复用。仓库 `aiter_meta/csrc` 下存在同名 sampling 源文件，为使用旧版 hipCUB 接口（`FlagHeads`）的历史副本，当前生效实现以 `csrc/` 与 `aiter/ops/sampling.py` 为准。
 
-## 性能报告（BW1100 / gfx938）
+## 性能报告（gfx938）
 
 测试日期 2026-09-23，**original** 表示优化前的 AITER 实现，**optimized** 表示优化后的实现。
 
@@ -230,7 +230,7 @@ python -B op_tests/test_sampling.py --ops top_k joint rng --batch 128 --vocab 13
 
 | 项目 | gfx938 |
 |---|---|
-| 设备 / 产品型号 | GPU0，BW1100 |
+| 测试卡 | GPU0 |
 | 计算单元（CU）数 | 64 |
 | 可见显存 | 147440 MiB |
 | 测试日期 | 2026-09-23 |
@@ -315,15 +315,15 @@ python -B op_tests/test_sampling.py --ops top_k joint rng --batch 128 --vocab 13
 - **top-k 与 joint 全矩阵领先**：几何平均分别为 1.8055x 与 1.7480x，最大单项为 `top_p B=32、V=128256` 的 2.490x，top-k / joint 在同 shape 也达到 2.378x / 2.395x。`V=128256` 宽词表 shape 的收益整体大于 `V=32768`（行扫描与二分成本占比更高），与实现中「累加质量越限提前结束扫描、单次遍历同时统计两个收敛阈值」等改动方向一致；本文数据不能拆分出每项技术各自的贡献。
 - **top-p 是唯一有落败项的接口**：小 batch（B=1、B=8）且 `V=32768` 时 AITER 分别慢 11.0% 与 22.5%，而同 shape 的 top-k 与 joint 均领先 41%–59%，落败集中在纯 top-p 路径的小 launch 形态。AITER 与 original 的 top-p kernel 是不同实现，本文数据不足以把差距归因到单一因素；以纯 top-p、小 batch 为主的使用方建议按自身 shape 实测后取舍。
 - **p99 尾部一致占优**：24/24 个 case 中 AITER 的 p99 低于 original，宽词表下差距最大（如 `top_k B=32、V=128256`：1060.799 µs 对 2500.637 µs）。p99 含主机调度尾部，绝对值应结合口径节理解；两列同口径，方向可信。
-- **适用范围**：结果限定于所列设备（BW1100 / gfx938）、软件版本（PyTorch 2.10.0 + `torch.version.hip` 6.3.26113；AITER JIT AICC clang 18.0.0）、输入分布（均匀 softmax、约半数行关闭过滤）与上列 shape。未测 vLLM 等端到端吞吐、`deterministic=False`、Graph 回放、FP16/BF16 输入与 `indices` 路径；采样时延与随机数路径相关，其他分布（如尖锐 logits）下的时延不能由本文推导。本文为设备级算子计时，不代表模型端到端加速。
+- **适用范围**：结果限定于所列设备（gfx938）、软件版本（PyTorch 2.10.0 + `torch.version.hip` 6.3.26113；AITER JIT AICC clang 18.0.0）、输入分布（均匀 softmax、约半数行关闭过滤）与上列 shape。未测 vLLM 等端到端吞吐、`deterministic=False`、Graph 回放、FP16/BF16 输入与 `indices` 路径；采样时延与随机数路径相关，其他分布（如尖锐 logits）下的时延不能由本文推导。本文为设备级算子计时，不代表模型端到端加速。
 
 ## 版本与数据追溯
 
 | 项目 | 标识 |
 |---|---|
 | 源码版本（本文整理、功能验证与 AITER 性能侧基准） | commit `08b66ee4cd1403fb7160e659bba14193f779d58e` |
-| 功能验证 | 2026-09-23，`op_tests/test_sampling.py` 11/11 PASS（PyTorch 2.10.0 / HIP 6.3.26113 / BW1100 / DTK 26.04） |
-| 性能数据采集 | 2026-09-23，BW1100 / gfx938，单卡 GPU0 |
+| 功能验证 | 2026-09-23，`op_tests/test_sampling.py` 11/11 PASS（PyTorch 2.10.0 / HIP 6.3.26113 / gfx938 / DTK 26.04） |
+| 性能数据采集 | 2026-09-23，gfx938，单卡 GPU0 |
 
 - [Python 公开接口与参数处理](../aiter/ops/sampling.py)
 - [native kernel 实现](../csrc/kernels/sampling.cu)

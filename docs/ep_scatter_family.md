@@ -159,7 +159,7 @@ ep_gather(expert_output,ids,weights,inv,None,out)
 
 ## 验证和当前性能
 
-2026-10-21：gfx936/BW1000 64G（Torch 2.10.0）和 gfx938/BW1101（Torch 2.11.0）
+2026-10-21：gfx936（Torch 2.10.0）和 gfx938（Torch 2.11.0）
 各通过旧接口88项测试：原58项、大K/E、双ids类型、高段map、empty/zero及错误dtype、FP32 Gather、
 非默认stream和变化输入Graph。
 

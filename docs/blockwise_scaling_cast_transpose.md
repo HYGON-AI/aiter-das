@@ -78,7 +78,7 @@ blockwise_scaled_cast_transpose(
 
 ## 性能数据
 
-测试平台：nmz27（gfx938, 72CU, sramecc+:xnack-），DTK dcc/hipcc 基座，`HIP_VISIBLE_DEVICES=3`；对比口径：event 计时（测试脚本打印，35 case 可比全集）与 hipprof kernel 口径（`prof_*_AvgNs`）。数据为定稿值（三处采集坏点已复采仲裁，全 35 case 无排除行）。
+测试平台：gfx938（72 CU，sramecc+:xnack-），DTK dcc/hipcc 基座，`HIP_VISIBLE_DEVICES=3`；对比口径：event 计时（测试脚本打印，35 case 可比全集）与 hipprof kernel 口径（`prof_*_AvgNs`）。数据为定稿值（三处采集坏点已复采仲裁，全 35 case 无排除行）。
 
 ### event 全集（35 case，aiter vs origin）
 

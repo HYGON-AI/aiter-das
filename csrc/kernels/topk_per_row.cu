@@ -737,7 +737,7 @@ static __global__ __launch_bounds__(kNumThreadsPerBlock) void topKPerRowDecode(
 }
 
 // Occupancy-aware blocks-per-row for small-batch long rows.
-// Empirically (BW1100): 2-way 16K and 4-way 32K lose to launch+merge
+// Empirically (gfx938): 2-way 16K and 4-way 32K lose to launch+merge
 // overhead because merge width (blocks*k) is in the same ballpark as N.
 // Only split when N >= 64K so that 4–8 segments of >=8K leave merge << N.
 static int chooseBlocksPerRow(int64_t numRows, int64_t rowLen, int64_t topK) {
@@ -929,7 +929,7 @@ void top_k_per_row_prefill(const torch::Tensor& logits,
                            const torch::Tensor& rowEnds, torch::Tensor& indices,
                            int64_t numRows, int64_t stride0, int64_t stride1,
                            int64_t topK) {
-  // Use decode-aligned 200K — 12K made BlockRadixSort a net loss on BW1100.
+  // Use decode-aligned 200K — 12K made BlockRadixSort a net loss on gfx938.
   constexpr int kSortingAlgorithmThreshold = 200 * 1000;
   constexpr int kSplitWorkThreshold = 10 * 200 * 1000;
   // Short rows (insertion sort): keep 1024 threads; SMEM union ~20 KiB →

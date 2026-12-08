@@ -38,7 +38,6 @@ pip uninstall aiter -y
 根据目标 GPU 架构指定编译参数，以 **develop 模式** 安装：
 
 ```Bash
-# gfx936 对应 BMZ，gfx938 对应 NMZ
 GPU_ARCHS="gfx936;gfx938" python setup.py develop
 ```
 
@@ -1119,7 +1118,7 @@ out.float().sum().backward()
 - 显式保留加法、SiLU 等中间结果的输入 dtype 舍入边界；指数等运算仍可能与其他后端不同，不保证逐位一致。
 - 反向保存两个输入并重算加法，不额外保存相加结果；峰值显存收益取决于实际张量生命周期。
 - 上层应分别传入 `base`、`delta`，保留 LoRA scaling、dtype 和模块 hooks 语义。
-- BW1000/gfx936 用户验证：独立测试 25 项、DiffSynth 集成测试 4 项通过；实际训练反馈 loss 无异常，单步约减少 0.3 s。该结果为特定工作负载反馈，不是通用性能保证。
+- gfx936 用户验证：独立测试 25 项、DiffSynth 集成测试 4 项通过；实际训练反馈 loss 无异常，单步约减少 0.3 s。该结果为特定工作负载反馈，不是通用性能保证。
 
 在已配置 AITER 的环境中，选择空闲卡执行（下例为卡 1）：
 

@@ -3301,7 +3301,6 @@ def get_config_file_name(E: int,
                          is_bottom: bool = False,
                          use_moe_wna16_cuda: bool = False) -> str:
     device_name = get_device_name()
-    # device_name = "BW200"
     if device_name == 'BW200' or device_name.upper().startswith('BW'):
         device_name = 'BW200'
     dtype_selector = "" if not dtype else f",dtype={dtype}"

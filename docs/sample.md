@@ -186,7 +186,6 @@ native 入口编入 `module_sample`，JIT 编译配置带 `-DCK_TILE_USE_BUFFER_
 
 | 项目 | gfx936 | gfx938 |
 |---|---|---|
-| 产品型号 | BW1000 64G | BW1100 |
 | 计算单元（CU）数 | 80 | 64 |
 | 可见显存 | 65520 MiB | 147440 MiB |
 | PyTorch / `torch.version.hip` | 2.11.0 / 6.3.26113 | 2.11.0 / 7.2.26365 |
@@ -266,7 +265,7 @@ gfx946 为 perf model 环境，按规划只验功能与多 die，不验性能（
 |---|---|
 | 源码基线 | commit `a620f2a05966c4009932af32914dec6296d83746` |
 | 功能验证 | 2026-11-06，gfx936 / gfx938 全量 PASS，gfx946 9/9 PASS |
-| 性能数据采集 | 2026-11-06，BW1000 64G / gfx936 与 BW1100 / gfx938 |
+| 性能数据采集 | 2026-11-06，gfx936 与 gfx938 |
 
 - [Python 公开接口与 Philox 状态处理](../aiter/ops/sample.py)
 - [native kernel 实现](../csrc/kernels/sample_kernels.cu)

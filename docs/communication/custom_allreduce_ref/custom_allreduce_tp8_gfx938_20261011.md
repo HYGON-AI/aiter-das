@@ -7,7 +7,7 @@ Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 [返回最新用法与性能](../custom_allreduce.md)
 
-架构gfx938，BW1100，72 CU，8张GPU，单机IPC。Torch 2.11.0 / HIP 6.3.26113。
+架构gfx938，72 CU，8张GPU，单机IPC。Torch 2.11.0 / HIP 6.3.26113。
 共享GPU环境，有其他计算/显存占用；结果不代表独占性能。
 比较版本为`892b5d9c`与旧基线`9fb16b23`。本表采用历史auto范围；当前TP8 auto使用传统路径，见[组合结果](custom_allreduce_optimized_20261011.md)。
 
