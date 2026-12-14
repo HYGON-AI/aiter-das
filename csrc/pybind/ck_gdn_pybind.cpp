@@ -89,4 +89,30 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("has_dt_bias")  = false,
           py::arg("store_final_state") = true,
           py::arg("validate_varlen") = true);
+
+    m.def("ck_gdn_prefill_slot_workspace_bytes",
+          &aiter::ck_gdn::prefill_slot_workspace_bytes_entry,
+          "Bytes required for ck_gdn_prefill_slot's flat workspace tensor.",
+          py::arg("tokens"),
+          py::arg("num_chunks"),
+          py::arg("h_v") = 32);
+
+    m.def("ck_gdn_prefill_slot",
+          &aiter::ck_gdn::prefill_slot,
+          "Slot-indexed CK GDN prefill with optional 64-token FP32 checkpoint export.",
+          py::arg("q"),
+          py::arg("k"),
+          py::arg("v"),
+          py::arg("g"),
+          py::arg("beta"),
+          py::arg("cu_seqlens"),
+          py::arg("chunk_indices"),
+          py::arg("chunk_offsets"),
+          py::arg("state_pool"),
+          py::arg("state_slots"),
+          py::arg("has_history"),
+          py::arg("checkpoint_offsets") = std::nullopt,
+          py::arg("checkpoint_slots")   = std::nullopt,
+          py::arg("workspace")          = std::nullopt,
+          py::arg("scale")              = std::nullopt);
 }
