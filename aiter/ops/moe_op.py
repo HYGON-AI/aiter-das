@@ -622,3 +622,132 @@ def fused_moe_router_topk(
         top_k, renormalize, bf16_round_logits,
     )
     return topk_weights, topk_ids
+@compile_ops("module_moe_shared_expert_gated", fc_name="fused_silu_mul_bf16_forward")
+def _fused_silu_mul_bf16_forward(gu: Tensor, out_h: Tensor) -> None: ...
+
+
+@compile_ops("module_moe_shared_expert_gated", fc_name="fused_expert_gate_scale_forward")
+def _fused_expert_gate_scale_forward(
+    x: Tensor, w_eg: Tensor, mlp: Tensor, out: Tensor
+) -> None: ...
+
+
+@compile_ops("module_moe_shared_expert_gated", fc_name="fused_expert_gate_scale_add_forward")
+def _fused_expert_gate_scale_add_forward(
+    x: Tensor, w_eg: Tensor, mlp: Tensor, routed_out: Optional[Tensor], out: Tensor
+) -> None: ...
+
+
+@compile_ops("module_moe_shared_expert_gated", fc_name="fused_shared_expert_gated_forward")
+def _fused_shared_expert_gated_forward(
+    x: Tensor,
+    w_gate_up: Tensor,
+    w_down: Tensor,
+    w_expert_gate: Optional[Tensor],
+    out: Tensor,
+    ws_h: Tensor,
+    ws_gu: Tensor,
+    ws_h_bf16: Tensor,
+    ws_g: Tensor,
+    ws_tile_cnt: Tensor,
+    ws_barrier: Tensor,
+    ws_d_gen: Tensor,
+) -> None: ...
+
+
+_SHARED_EXPERT_WS_CACHE: dict[tuple[int, int], tuple[Tensor, ...]] = {}
+
+
+def _get_shared_expert_ws(device: torch.device, T: int, I: int) -> tuple[Tensor, ...]:
+    dev_idx = device.index if device.index is not None else 0
+    cap_t = max(256, T)
+    key = (dev_idx, I)
+    cached = _SHARED_EXPERT_WS_CACHE.get(key)
+    if cached is not None and cached[0].size(0) >= cap_t:
+        return cached
+    ws = (
+        torch.empty((cap_t, I), dtype=torch.float32, device=device),
+        torch.empty((cap_t, 2 * I), dtype=torch.float32, device=device),
+        torch.empty((cap_t, I), dtype=torch.bfloat16, device=device),
+        torch.empty((cap_t,), dtype=torch.float32, device=device),
+        torch.zeros((1,), dtype=torch.int32, device=device),
+        torch.zeros((1,), dtype=torch.int32, device=device),
+        torch.zeros((1,), dtype=torch.int32, device=device),
+    )
+    _SHARED_EXPERT_WS_CACHE[key] = ws
+    return ws
+
+
+def fused_silu_mul_bf16(
+    gate_up: Tensor, out: Optional[Tensor] = None
+) -> Tensor:
+    """Fused BF16 SwiGLU: out = silu(gate_up[:, :I]) * gate_up[:, I:]."""
+    if not gate_up.is_contiguous():
+        gate_up = gate_up.contiguous()
+    T, two_i = gate_up.shape
+    I = two_i // 2
+    if out is None:
+        out = torch.empty((T, I), dtype=torch.bfloat16, device=gate_up.device)
+    if T > 0:
+        _fused_silu_mul_bf16_forward(gate_up, out)
+    return out
+
+
+def fused_expert_gate_scale_add(
+    mlp: Tensor,
+    x: Tensor,
+    w_expert_gate: Tensor,
+    routed_out: Optional[Tensor] = None,
+    out: Optional[Tensor] = None,
+) -> Tensor:
+    """Fused sigmoid(x @ w_eg^T) * mlp (+ optional routed_out); supports in-place out=routed_out."""
+    if not mlp.is_contiguous():
+        mlp = mlp.contiguous()
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not w_expert_gate.is_contiguous():
+        w_expert_gate = w_expert_gate.contiguous()
+    if routed_out is not None and not routed_out.is_contiguous():
+        routed_out = routed_out.contiguous()
+    if out is None:
+        out = torch.empty_like(mlp)
+    if x.size(0) > 0:
+        _fused_expert_gate_scale_add_forward(x, w_expert_gate, mlp, routed_out, out)
+    return out
+
+
+def fused_moe_shared_expert_gated(
+    x: Tensor,
+    w_gate_up: Tensor,
+    w_down: Tensor,
+    w_expert_gate: Optional[Tensor] = None,
+    out: Optional[Tensor] = None,
+) -> Tensor:
+    """Fused Shared Expert + optional sigmoid gate (Graph-safe, H=2048)."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not w_gate_up.is_contiguous():
+        w_gate_up = w_gate_up.contiguous()
+    if not w_down.is_contiguous():
+        w_down = w_down.contiguous()
+    if w_expert_gate is not None and not w_expert_gate.is_contiguous():
+        w_expert_gate = w_expert_gate.contiguous()
+    T = x.size(0)
+    I = w_down.size(1)
+    if out is None:
+        out = torch.empty_like(x)
+    if T == 0:
+        return out
+    if T >= 2:
+        gu = torch.nn.functional.linear(x, w_gate_up)
+        h_view = torch.empty((T, I), dtype=torch.bfloat16, device=x.device)
+        _fused_silu_mul_bf16_forward(gu, h_view)
+        if w_expert_gate is not None and w_expert_gate.numel() > 0:
+            mlp = torch.nn.functional.linear(h_view, w_down)
+            _fused_expert_gate_scale_forward(x, w_expert_gate, mlp, out)
+        else:
+            torch.mm(h_view, w_down.t(), out=out)
+        return out
+    ws = _get_shared_expert_ws(x.device, T, I)
+    _fused_shared_expert_gated_forward(x, w_gate_up, w_down, w_expert_gate, out, *ws)
+    return out
