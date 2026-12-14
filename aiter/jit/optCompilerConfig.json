@@ -355,6 +355,10 @@
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/moe_shared_expert_gated_pybind.cpp'",
             "f'{AITER_CSRC_DIR}/kernels/moe_shared_expert_gated.cu'"
+    "module_moe_map_sort": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/moe_map_sort_pybind.cpp'",
+            "f'{AITER_CSRC_DIR}/kernels/moe_map_sort.cu'"
         ],
         "flags_extra_cc": [
             "'-Wno-unused-variable'",
