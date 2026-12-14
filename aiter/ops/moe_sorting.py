@@ -41,3 +41,21 @@ def moe_sorting_ck_ids_to_moe_c(
     num_tokens: int,
     topk: int,
 ) -> None: ...
+
+
+@compile_ops("module_moe_map_sort", fc_name="moe_map_and_sort_fwd")
+def moe_map_and_sort_fwd(
+    topk_ids: torch.Tensor,
+    topk_weights: torch.Tensor,
+    expert_map: Optional[torch.Tensor],
+    sorted_token_ids: torch.Tensor,
+    sorted_weights: torch.Tensor,
+    sorted_expert_ids: torch.Tensor,
+    tokens_positions_per_expert: torch.Tensor,
+    num_valid_ids: torch.Tensor,
+    global_num_experts: int,
+    local_num_experts: int,
+    block_m: int = 32,
+) -> None:
+    """Single-CTA fused EP route-mapping + MoE sorting (E_global/E_local <= 256)."""
+    ...
