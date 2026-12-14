@@ -359,6 +359,10 @@
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/moe_map_sort_pybind.cpp'",
             "f'{AITER_CSRC_DIR}/kernels/moe_map_sort.cu'"
+    "module_masked_moe_sum": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/masked_moe_sum_pybind.cpp'",
+            "f'{AITER_CSRC_DIR}/kernels/masked_moe_sum.cu'"
         ],
         "flags_extra_cc": [
             "'-Wno-unused-variable'",

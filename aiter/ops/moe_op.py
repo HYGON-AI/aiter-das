@@ -751,3 +751,13 @@ def fused_moe_shared_expert_gated(
     ws = _get_shared_expert_ws(x.device, T, I)
     _fused_shared_expert_gated_forward(x, w_gate_up, w_down, w_expert_gate, out, *ws)
     return out
+@compile_ops("module_masked_moe_sum", fc_name="masked_moe_sum")
+def masked_moe_sum(
+    input: Tensor,
+    topk_ids: Tensor,
+    expert_map: Optional[Tensor],
+    output: Tensor,
+    global_num_experts: int,
+) -> None:
+    """Pure-HIP Masked MoE Sum skipping remote/invalid EP routes (BF16/FP16, H % 8 == 0)."""
+    ...
