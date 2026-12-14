@@ -528,3 +528,15 @@ def ck_moe_per_token_quant(
 #     block_m: Optional[int] = 32,
 #     sorted_weights: Optional[Tensor] = None,
 # ): ...
+
+
+@compile_ops("module_masked_moe_sum", fc_name="masked_moe_sum")
+def masked_moe_sum(
+    input: Tensor,
+    topk_ids: Tensor,
+    expert_map: Optional[Tensor],
+    output: Tensor,
+    global_num_experts: int,
+) -> None:
+    """Pure-HIP Masked MoE Sum skipping remote/invalid EP routes (BF16/FP16, H % 8 == 0)."""
+    ...
