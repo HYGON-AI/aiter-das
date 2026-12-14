@@ -329,6 +329,7 @@
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/ck_gdn_pybind.cpp'",
             "f'{AITER_CSRC_DIR}/ck_gdn/ck_gdn_prefill.cpp'",
+            "f'{AITER_CSRC_DIR}/ck_gdn/ck_gdn_prefill_slot.cu'",
             "f'{AITER_CSRC_DIR}/ck_gdn/ck_gdn_decode.cpp'",
             "f'{CK_DIR}/example_hcu/ck_tile/21_gdn/prefill'",
             "f'{CK_DIR}/example_hcu/ck_tile/21_gdn/decode'"
