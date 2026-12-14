@@ -347,6 +347,26 @@
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
+    "module_moe_router_topk": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/moe_router_topk_pybind.cpp'",
+            "f'{AITER_CSRC_DIR}/kernels/moe_router_topk.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'"
+        ],
+        "flags_extra_hip": [
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/kernels'"
+        ],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
     "module_gdn_ck": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/ck_gdn_pybind.cpp'",
