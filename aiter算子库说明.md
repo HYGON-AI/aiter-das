@@ -1,6 +1,12 @@
 # AITER 算子库说明
 
-AITER 为 HCU 提供 PyTorch 算子。已有 wheel 时，按 [1.2 安装](#wheel) 后直接运行 [1.4 自检](#quickstart)。需要自己编译或修改代码时，从 [1.3 源码安装](#source) 开始。
+## AITER 简介
+
+AITER（AI Tensor Engine for ROCm）是服务深度学习的高性能张量算子库。面向 HCU 生态适配和优化大模型推理中的计算与多卡通信等算子。开发者可以在 PyTorch 模型中直接调用这些算子，也可以将它们集成到 vLLM、SGLang 等推理框架中。
+
+AITER 通过 PyTorch 接口封装 HIP C++、Composable Kernel（CK）、Triton 和汇编（ASM）等底层实现。HCU 版本使用 DTK 工具链构建原生算子，既可以在制作 wheel 时预编译，也可以在首次调用时按需编译（JIT）。
+
+**快速上手**　已有 wheel 时，按 [1.2 节安装](#wheel) 后运行 [1.4 节的自检示例](#quickstart)。需要从源码编译或修改算子时，请从 [1.3 节](#source) 开始。
 
 ## 目录
 
