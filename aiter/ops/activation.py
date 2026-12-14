@@ -295,3 +295,39 @@ def relu2(input: Tensor) -> Tensor:
     output = torch.empty_like(input)
     _jit_relu2(output, input)
     return output
+
+
+@compile_ops("module_moe_act_quant_int8", fc_name="fused_silu_mul_per_token_quant_int8")
+def _fused_silu_mul_per_token_quant_int8(
+    input: Tensor,
+    out_q: Tensor,
+    out_scale: Tensor,
+) -> None: ...
+
+
+def fused_silu_mul_per_token_quant_int8(
+    input: Tensor,
+    out_q: Optional[Tensor] = None,
+    out_scale: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    """Fused BF16 SwiGLU (silu_and_mul) + per-token INT8 quantization.
+
+    Args:
+        input: Contiguous BF16 tensor of shape ``[rows, 2 * inter]``.
+        out_q: Optional preallocated INT8 tensor of shape ``[rows, inter]``.
+        out_scale: Optional preallocated FP32 tensor of shape ``[rows, 1]`` or ``[rows]``.
+
+    Returns:
+        ``(out_q, out_scale)`` aligned with two-step ``silu_and_mul`` + ``per_token_quant_int8``.
+    """
+    if not input.is_contiguous():
+        input = input.contiguous()
+    rows, two_inter = input.shape
+    inter = two_inter // 2
+    if out_q is None:
+        out_q = torch.empty((rows, inter), dtype=torch.int8, device=input.device)
+    if out_scale is None:
+        out_scale = torch.empty((rows, 1), dtype=torch.float32, device=input.device)
+    if rows > 0 and inter > 0:
+        _fused_silu_mul_per_token_quant_int8(input, out_q, out_scale)
+    return out_q, out_scale
