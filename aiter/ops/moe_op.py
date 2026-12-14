@@ -528,3 +528,97 @@ def ck_moe_per_token_quant(
 #     block_m: Optional[int] = 32,
 #     sorted_weights: Optional[Tensor] = None,
 # ): ...
+
+
+@compile_ops("module_moe_router_topk", fc_name="fused_bf16_topk_softmax_forward")
+def _fused_bf16_topk_softmax_forward(
+    logits_bf16: Tensor,
+    topk_weights: Tensor,
+    topk_ids: Tensor,
+    top_k: int = 8,
+    renormalize: bool = True,
+) -> None: ...
+
+
+@compile_ops("module_moe_router_topk", fc_name="fused_moe_router_topk_forward")
+def _fused_moe_router_topk_forward(
+    x: Tensor,
+    weight: Tensor,
+    topk_weights: Tensor,
+    topk_ids: Tensor,
+    ws_logits: Tensor,
+    ws_counters: Tensor,
+    top_k: int = 8,
+    renormalize: bool = True,
+    bf16_round_logits: bool = True,
+) -> None: ...
+
+
+_ROUTER_TOPK_WS_CACHE: dict[tuple[int, int], tuple[Tensor, Tensor]] = {}
+
+
+def _get_router_topk_ws(device: torch.device, T: int, E: int) -> tuple[Tensor, Tensor]:
+    dev_idx = device.index if device.index is not None else 0
+    cap_t = max(512, T)
+    key = (dev_idx, E)
+    cached = _ROUTER_TOPK_WS_CACHE.get(key)
+    if cached is not None and cached[0].size(1) >= cap_t:
+        return cached
+    ws_logits = torch.empty((4, cap_t, E), dtype=torch.float32, device=device)
+    ws_counters = torch.zeros((cap_t,), dtype=torch.int32, device=device)
+    _ROUTER_TOPK_WS_CACHE[key] = (ws_logits, ws_counters)
+    return ws_logits, ws_counters
+
+
+def fused_bf16_topk_softmax(
+    logits_bf16: Tensor,
+    top_k: int = 8,
+    renormalize: bool = True,
+    topk_weights: Optional[Tensor] = None,
+    topk_ids: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    """Direct BF16 [T, 256] Wave64 register-only Top-8 Softmax (zero FP32 cast, zero LDS)."""
+    if not logits_bf16.is_contiguous():
+        logits_bf16 = logits_bf16.contiguous()
+    T = logits_bf16.size(0)
+    if topk_weights is None:
+        topk_weights = torch.empty((T, top_k), dtype=torch.float32, device=logits_bf16.device)
+    if topk_ids is None:
+        topk_ids = torch.empty((T, top_k), dtype=torch.int32, device=logits_bf16.device)
+    if T > 0:
+        _fused_bf16_topk_softmax_forward(logits_bf16, topk_weights, topk_ids, top_k, renormalize)
+    return topk_weights, topk_ids
+
+
+def fused_moe_router_topk(
+    x: Tensor,
+    weight: Tensor,
+    top_k: int = 8,
+    renormalize: bool = True,
+    bf16_round_logits: bool = True,
+    topk_weights: Optional[Tensor] = None,
+    topk_ids: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    """Fused MoE Router GEMM + Top-K Softmax (Graph-safe, 0-drift vs BF16 F.linear + topk_softmax)."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    T = x.size(0)
+    E = weight.size(0)
+    if topk_weights is None:
+        topk_weights = torch.empty((T, top_k), dtype=torch.float32, device=x.device)
+    if topk_ids is None:
+        topk_ids = torch.empty((T, top_k), dtype=torch.int32, device=x.device)
+    if T == 0:
+        return topk_weights, topk_ids
+    if bf16_round_logits and E == 256 and top_k == 8:
+        logits_bf16 = torch.nn.functional.linear(x, weight)
+        _fused_bf16_topk_softmax_forward(logits_bf16, topk_weights, topk_ids, top_k, renormalize)
+        return topk_weights, topk_ids
+    ws_logits, ws_counters = _get_router_topk_ws(x.device, T, E)
+    _fused_moe_router_topk_forward(
+        x, weight, topk_weights, topk_ids, ws_logits, ws_counters,
+        top_k, renormalize, bf16_round_logits,
+    )
+    return topk_weights, topk_ids
