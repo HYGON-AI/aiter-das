@@ -662,11 +662,22 @@ t=9008、H16/HV64 → **3621.3 us**（当时 HIPC 侧缺少同粒度入口，未
 - `cp_context` 是 CK 侧的单进程功能模拟（不建真实进程、不调 RCCL），仅用于验证
   multi-rank payload、内存布局与 merge 逻辑，性能未优化。
 
+## 8. 工作槽直读与 64-token FP32 中途快照入口（`ck_gdn_prefill_slot`）
+
+针对开启 prefix caching 与 Mamba/GDN 中途快照（`--enable-mamba-shared-prefix-checkpoint`）的 Prefill 场景，新增 `aiter.ck_gdn_prefill_slot`，直接按槽位索引读取/原地更新独占工作槽并在严格内部的 64-token 边界导出 FP32 checkpoint 快照，省去 dense `initial_state` 拷贝与 `final_state` 回写。
+
+| API | 作用 |
+|---|---|
+| `aiter.ck_gdn_prefill_slot(q, k, v, g, beta, state_pool, state_slots, has_initial_state, cu_seqlens, chunk_indices, chunk_offsets, checkpoint_slots=None, checkpoint_token_offsets=None, ...)` | 工作槽直读/原地更新 + 可选 64-token 边界 FP32 快照导出，返回 `out [T, HV, 128]` |
+
+- **约束与保护**：`HK=16, HV=32, K=V=128`、BF16 `q/k/v`、FP32 `g/beta/state_pool`；物理槽 `0` 固定为 NULL 保护槽（不读不写），使用 64 位行 stride 支持大显存池地址；兼容 CUDA/HIP Graph 回放。
+- **单测**：`pytest -q op_tests/test_ck_gdn_slot_checkpoint.py`（覆盖冷/热混批、64-token FP32 checkpoint 精度、Slot 0 保护及 50 轮 HIP Graph 回放）。
+
 ## 代码索引
 
 - [Python 公开接口](../aiter/ops/ck_gdn.py)
-- [prefill 适配器](../csrc/ck_gdn/ck_gdn_prefill.cpp)、[decode 适配器](../csrc/ck_gdn/ck_gdn_decode.cpp)
+- [prefill 适配器](../csrc/ck_gdn/ck_gdn_prefill.cpp)、[slot/checkpoint prefill 适配器](../csrc/ck_gdn/ck_gdn_prefill_slot.cu)、[decode 适配器](../csrc/ck_gdn/ck_gdn_decode.cpp)
 - [workspace 布局](../csrc/ck_gdn/ck_gdn_common.h)、[pybind 表面](../csrc/pybind/ck_gdn_pybind.cpp)
-- [功能测试](../op_tests/test_ck_gdn_native.py)、[基准脚本](../op_tests/op_benchmarks/bench_ck_gdn_native.py)
+- [功能测试](../op_tests/test_ck_gdn_native.py)、[slot/checkpoint 单测](../op_tests/test_ck_gdn_slot_checkpoint.py)、[基准脚本](../op_tests/op_benchmarks/bench_ck_gdn_native.py)
 - [HIPC 入口（aiter/ops/fla.py）](../aiter/ops/fla.py)
 - [CK example 实现与历史性能表](../3rdparty/composable_kernel/example_hcu/ck_tile/21_gdn/README.md)
