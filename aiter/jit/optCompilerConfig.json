@@ -336,8 +336,10 @@
         ],
         "flags_extra_hip": [
             "'-Wno-unused-variable'",
-            "'-Wno-unused-parameter'"
+            "'-Wno-unused-parameter'",
+            "'-mllvm -enable-post-misched=1'"
         ],
+        "prefer_hipcc": true,
         "extra_ldflags": "None",
         "extra_include": [
             "f'{AITER_CSRC_DIR}/kernels'"
