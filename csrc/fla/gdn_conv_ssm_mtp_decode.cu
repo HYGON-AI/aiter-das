@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
+//
 // Pure-HIP Non-Temporal float4 Fused GDN MTP Decode:
 //   Stage 1: Q/K causal_conv1d_update + SiLU + L2Norm*scale
 //   Stage 2: V causal_conv1d_update + SSM recurrence (non-temporal float4 SSM state load/store
