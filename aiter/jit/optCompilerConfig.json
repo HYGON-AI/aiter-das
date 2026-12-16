@@ -347,6 +347,103 @@
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
+    "module_gdn_ck": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/ck_gdn_pybind.cpp'",
+            "f'{AITER_CSRC_DIR}/ck_gdn/ck_gdn_prefill.cpp'",
+            "f'{AITER_CSRC_DIR}/ck_gdn/ck_gdn_decode.cpp'",
+            "f'{CK_DIR}/example_hcu/ck_tile/21_gdn/prefill'",
+            "f'{CK_DIR}/example_hcu/ck_tile/21_gdn/decode'"
+        ],
+        "flags_extra_cc": [
+            "'-Wno-shadow'",
+            "'-Wno-float-equal'",
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'",
+            "'-Wno-unused-local-typedef'"
+        ],
+        "flags_extra_hip": [
+            "'-Wno-shadow'",
+            "'-Wno-float-equal'",
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'",
+            "'-Wno-unused-local-typedef'",
+            "module_vgpr_compiler_flag(module_name)"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/ck_gdn'",
+            "f'{CK_DIR}/example_hcu/ck_tile/21_gdn'"
+        ],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
+    "module_moe_sum": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/moe_sum_pybind.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
+    "module_moe": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/moe_ck_pybind.cu'",
+            "f'{CK_DIR}/example_hcu/ck_tile/17_fused_moe/instances'",
+            "f'{CK_DIR}/example_hcu/ck_tile/17_fused_moe/moe_2stage'",
+            "f'{CK_DIR}/example_hcu/ck_tile/18_moe_quant/instances'",
+            "f'{AITER_CSRC_DIR}/py_itfs_ck/moe_kernels.cu'"
+        ],
+        "flags_extra_cc": [
+            "f'-DAITER_CK_MOE_ENABLE_FP32_ATOMIC={os.getenv(\"AITER_CK_MOE_ENABLE_FP32_ATOMIC\", \"1\")}'"
+        ],
+        "flags_extra_hip": [
+            "f'-DAITER_CK_MOE_ENABLE_FP32_ATOMIC={os.getenv(\"AITER_CK_MOE_ENABLE_FP32_ATOMIC\", \"1\")}'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [
+            "f'{CK_DIR}/example_hcu/ck_tile/17_fused_moe'",
+            "f'{CK_DIR}/example_hcu/ck_tile/18_moe_quant'"
+        ],
+        "verbose": "False",
+        "hipify": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_moe_utils":{
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/moe_utils_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/topk_softmax_kernels.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/moe_align_sum_kernels.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/moe_routing_kernels.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": ["'-DENABLE_FP8'"],
+        "extra_ldflags": "None",
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/include/ck_tile'"
+        ],
+        "verbose": "False",
+        "hifify": "True",
+        "blob_gen_cmd": "''"
+    },
+    "module_moe_asm": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/moe_asm_2stages_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/py_itfs_asm/asm_fmoe_2stage.cpp'",
+            "f'{AITER_CSRC_DIR}/py_itfs_asm/asm_fmoe_a8.cpp'",
+            "f'{AITER_CSRC_DIR}/py_itfs_asm/asm_fmoe_solutions.cpp'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "hipify":"True",
+        "blob_gen_cmd": "''"
+    },
     "module_moe_router_topk": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/moe_router_topk_pybind.cpp'",
@@ -445,103 +542,6 @@
             "f'{AITER_CSRC_DIR}/kernels'"
         ],
         "verbose": "False",
-        "blob_gen_cmd": "''"
-    },
-    "module_gdn_ck": {
-        "srcs": [
-            "f'{AITER_CSRC_DIR}/pybind/ck_gdn_pybind.cpp'",
-            "f'{AITER_CSRC_DIR}/ck_gdn/ck_gdn_prefill.cpp'",
-            "f'{AITER_CSRC_DIR}/ck_gdn/ck_gdn_decode.cpp'",
-            "f'{CK_DIR}/example_hcu/ck_tile/21_gdn/prefill'",
-            "f'{CK_DIR}/example_hcu/ck_tile/21_gdn/decode'"
-        ],
-        "flags_extra_cc": [
-            "'-Wno-shadow'",
-            "'-Wno-float-equal'",
-            "'-Wno-unused-variable'",
-            "'-Wno-unused-parameter'",
-            "'-Wno-unused-local-typedef'"
-        ],
-        "flags_extra_hip": [
-            "'-Wno-shadow'",
-            "'-Wno-float-equal'",
-            "'-Wno-unused-variable'",
-            "'-Wno-unused-parameter'",
-            "'-Wno-unused-local-typedef'",
-            "module_vgpr_compiler_flag(module_name)"
-        ],
-        "extra_ldflags": "None",
-        "extra_include": [
-            "f'{AITER_CSRC_DIR}/ck_gdn'",
-            "f'{CK_DIR}/example_hcu/ck_tile/21_gdn'"
-        ],
-        "verbose": "False",
-        "blob_gen_cmd": "''"
-    },
-    "module_moe_sum": {
-        "srcs": [
-            "f'{AITER_CSRC_DIR}/pybind/moe_sum_pybind.cu'"
-        ],
-        "flags_extra_cc": [],
-        "flags_extra_hip": [],
-        "extra_ldflags": "None",
-        "extra_include": [],
-        "verbose": "False",
-        "blob_gen_cmd": "''"
-    },
-    "module_moe": {
-        "srcs": [
-            "f'{AITER_CSRC_DIR}/pybind/moe_ck_pybind.cu'",
-            "f'{CK_DIR}/example_hcu/ck_tile/17_fused_moe/instances'",
-            "f'{CK_DIR}/example_hcu/ck_tile/17_fused_moe/moe_2stage'",
-            "f'{CK_DIR}/example_hcu/ck_tile/18_moe_quant/instances'",
-            "f'{AITER_CSRC_DIR}/py_itfs_ck/moe_kernels.cu'"
-        ],
-        "flags_extra_cc": [
-            "f'-DAITER_CK_MOE_ENABLE_FP32_ATOMIC={os.getenv(\"AITER_CK_MOE_ENABLE_FP32_ATOMIC\", \"1\")}'"
-        ],
-        "flags_extra_hip": [
-            "f'-DAITER_CK_MOE_ENABLE_FP32_ATOMIC={os.getenv(\"AITER_CK_MOE_ENABLE_FP32_ATOMIC\", \"1\")}'"
-        ],
-        "extra_ldflags": "None",
-        "extra_include": [
-            "f'{CK_DIR}/example_hcu/ck_tile/17_fused_moe'",
-            "f'{CK_DIR}/example_hcu/ck_tile/18_moe_quant'"
-        ],
-        "verbose": "False",
-        "hipify": "True",
-        "blob_gen_cmd": "''"
-    },
-    "module_moe_utils":{
-        "srcs": [
-            "f'{AITER_CSRC_DIR}/pybind/moe_utils_pybind.cu'",
-            "f'{AITER_CSRC_DIR}/kernels/topk_softmax_kernels.cu'",
-            "f'{AITER_CSRC_DIR}/kernels/moe_align_sum_kernels.cu'",
-            "f'{AITER_CSRC_DIR}/kernels/moe_routing_kernels.cu'"
-        ],
-        "flags_extra_cc": [],
-        "flags_extra_hip": ["'-DENABLE_FP8'"],
-        "extra_ldflags": "None",
-        "extra_include": [
-            "f'{AITER_CSRC_DIR}/include/ck_tile'"
-        ],
-        "verbose": "False",
-        "hifify": "True",
-        "blob_gen_cmd": "''"
-    },
-    "module_moe_asm": {
-        "srcs": [
-            "f'{AITER_CSRC_DIR}/pybind/moe_asm_2stages_pybind.cu'",
-            "f'{AITER_CSRC_DIR}/py_itfs_asm/asm_fmoe_2stage.cpp'",
-            "f'{AITER_CSRC_DIR}/py_itfs_asm/asm_fmoe_a8.cpp'",
-            "f'{AITER_CSRC_DIR}/py_itfs_asm/asm_fmoe_solutions.cpp'"
-        ],
-        "flags_extra_cc": [],
-        "flags_extra_hip": [],
-        "extra_ldflags": "None",
-        "extra_include": [],
-        "verbose": "False",
-        "hipify":"True",
         "blob_gen_cmd": "''"
     },
     "module_awq_gemm_asm": {
