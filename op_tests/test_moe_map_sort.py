@@ -121,6 +121,60 @@ def test_moe_map_and_sort_graph_replay():
     assert snap() == s0
 
 
+def test_moe_map_and_sort_input_validation():
+    device = torch.device("cuda")
+    M, K, E_global, E_local, block_m = 4, 8, 256, 128, 32
+    topk_ids = torch.randint(0, E_global, (M, K), device=device, dtype=torch.int32)
+    topk_weights = torch.rand((M, K), device=device, dtype=torch.float32)
+    emap = torch.full((E_global,), -1, device=device, dtype=torch.int32)
+    cap = M * K + E_local * block_m
+    o_ids = torch.empty(cap, device=device, dtype=torch.int32)
+    o_w = torch.empty(cap, device=device, dtype=torch.float32)
+    o_exp = torch.empty((cap + block_m - 1) // block_m, device=device, dtype=torch.int32)
+    o_pos = torch.empty(2 * E_local, device=device, dtype=torch.int32)
+    o_cnt = torch.empty(1, device=device, dtype=torch.int32)
+
+    # expert_map shorter than global_num_experts
+    with pytest.raises(RuntimeError):
+        moe_map_and_sort_fwd(
+            topk_ids, topk_weights, emap[:-1].contiguous(), o_ids, o_w, o_exp, o_pos, o_cnt,
+            E_global, E_local, block_m,
+        )
+    # undersized sorted_token_ids
+    with pytest.raises(RuntimeError):
+        moe_map_and_sort_fwd(
+            topk_ids, topk_weights, emap, torch.empty(16, device=device, dtype=torch.int32),
+            o_w, o_exp, o_pos, o_cnt, E_global, E_local, block_m,
+        )
+    # undersized tokens_positions_per_expert
+    with pytest.raises(RuntimeError):
+        moe_map_and_sort_fwd(
+            topk_ids, topk_weights, emap, o_ids, o_w, o_exp,
+            torch.empty(E_local, device=device, dtype=torch.int32), o_cnt,
+            E_global, E_local, block_m,
+        )
+
+
+def test_moe_map_and_sort_empty_batch():
+    device = torch.device("cuda")
+    K, E_global, E_local, block_m = 8, 256, 128, 32
+    topk_ids = torch.empty((0, K), device=device, dtype=torch.int32)
+    topk_weights = torch.empty((0, K), device=device, dtype=torch.float32)
+    o_ids = torch.empty(1, device=device, dtype=torch.int32)
+    o_w = torch.empty(1, device=device, dtype=torch.float32)
+    o_exp = torch.empty(1, device=device, dtype=torch.int32)
+    o_pos = torch.full((2 * E_local,), 77, device=device, dtype=torch.int32)
+    o_cnt = torch.full((1,), 99, device=device, dtype=torch.int32)
+
+    moe_map_and_sort_fwd(
+        topk_ids, topk_weights, None, o_ids, o_w, o_exp, o_pos, o_cnt,
+        E_global, E_local, block_m,
+    )
+    torch.cuda.synchronize()
+    assert int(o_cnt.item()) == 0
+    assert torch.all(o_pos == 0)
+
+
 def run_benchmark():
     device = torch.device("cuda")
     K, E_global, E_local, block_m = 8, 256, 128, 32

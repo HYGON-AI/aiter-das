@@ -76,6 +76,17 @@ def test_masked_moe_sum_graph_replay():
     assert torch.equal(out, ref)
 
 
+def test_masked_moe_sum_short_expert_map_raises():
+    device = torch.device("cuda")
+    M, top_k, H, E_global = 4, 8, 2048, 256
+    second = torch.randn((M, top_k, H), device=device, dtype=torch.bfloat16)
+    topk_ids = torch.randint(0, E_global, (M, top_k), device=device, dtype=torch.int32)
+    short_emap = torch.zeros((E_global - 1,), device=device, dtype=torch.int32)
+    out = torch.empty((M, H), device=device, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError):
+        masked_moe_sum(second, topk_ids, short_emap, out, E_global)
+
+
 def run_benchmark():
     device = torch.device("cuda")
     top_k, H, E_global, E_local = 8, 2048, 256, 128

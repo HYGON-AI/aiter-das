@@ -1,4 +1,5 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // Pure-HIP Masked MoE Sum: skips non-local / invalid EP routes so
 // stage-2 `second` buffer needs no zero-initialization (`torch.empty`) and
 // skips ~50% of HBM reads on EP=2.
@@ -6,6 +7,7 @@
 #include "masked_moe_sum.h"
 
 #include <ATen/hip/HIPContext.h>
+#include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -105,6 +107,9 @@ void masked_moe_sum(
                 "topk_ids must be contiguous 2D [M, top_k] CUDA tensor");
     TORCH_CHECK(output.is_cuda() && output.is_contiguous() && output.dim() == 2,
                 "output must be contiguous 2D [M, H] CUDA tensor");
+    const auto dev = input.device();
+    TORCH_CHECK(topk_ids.device() == dev && output.device() == dev,
+                "input, topk_ids, output must be on the same device");
     TORCH_CHECK(input.dtype() == output.dtype(), "input and output dtype mismatch");
     TORCH_CHECK(input.dtype() == torch::kBFloat16 || input.dtype() == torch::kFloat16,
                 "input/output must be bfloat16 or float16");
@@ -115,6 +120,7 @@ void masked_moe_sum(
     TORCH_CHECK(topk_ids.size(0) == M && topk_ids.size(1) == top_k, "topk_ids shape mismatch");
     TORCH_CHECK(output.size(0) == M && output.size(1) == H, "output shape mismatch");
     TORCH_CHECK((H & 7) == 0, "H must be a multiple of 8");
+    TORCH_CHECK(global_num_experts > 0, "global_num_experts must be positive");
     if (M == 0) return;
 
     int ids_is_i64 = 0;
@@ -128,11 +134,15 @@ void masked_moe_sum(
 
     const int32_t* emap_p = nullptr;
     if (expert_map.has_value() && expert_map->numel() > 0) {
-        TORCH_CHECK(expert_map->is_cuda() && expert_map->is_contiguous() && expert_map->dtype() == torch::kInt32,
-                    "expert_map must be contiguous int32 CUDA tensor");
+        TORCH_CHECK(expert_map->is_cuda() && expert_map->device() == dev &&
+                    expert_map->is_contiguous() && expert_map->dtype() == torch::kInt32,
+                    "expert_map must be contiguous int32 CUDA tensor on the same device");
+        TORCH_CHECK(expert_map->numel() >= global_num_experts,
+                    "expert_map length must be >= global_num_experts");
         emap_p = expert_map->data_ptr<int32_t>();
     }
 
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(dev);
     auto stream = at::hip::getCurrentHIPStream().stream();
     const dim3 grid((H + 511) / 512, M);
     const dim3 block(64);

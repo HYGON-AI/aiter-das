@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "moe_shared_expert_gated.h"
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <torch/extension.h>
 #include <ATen/hip/HIPContext.h>
+#include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <cstdint>
 #include <cmath>
 
@@ -96,10 +99,11 @@ __global__ void fused_shared_expert_single_launch_kernel(
     const int t_block = blockIdx.y;
     const int t_base = t_block * BM;
 
-    // Graph-safe GPU-side generation read BEFORE barrier
-    int cur_gen = 0;
+    // Graph-safe GPU-side barrier target read BEFORE barrier (stores cumulative CTA arrivals,
+    // so alternating P=32 (T=1, I=128) and NUM_CTAS=64 (T=2..32) on the same workspace never deadlocks).
+    int target = 0;
     if (tid == 0) {
-        cur_gen = __scoped_atomic_load_n(&ws_d_gen[t_block], __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1;
+        target = __scoped_atomic_load_n(&ws_d_gen[t_block], __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + P;
     }
 
     bf16x8 x_reg[BM][VECS_PER_LANE];
@@ -199,12 +203,11 @@ __global__ void fused_shared_expert_single_launch_kernel(
 
     __syncthreads();
     if (tid == 0) {
-        const int target = cur_gen * P;
         __threadfence();
         __scoped_atomic_fetch_add(&ws_barrier[t_block], 1, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
-        while (__scoped_atomic_load_n(&ws_barrier[t_block], __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) < target) {}
+        while (static_cast<int>(__scoped_atomic_load_n(&ws_barrier[t_block], __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) - target) < 0) {}
         __threadfence();
-        if (p_id == 0) __scoped_atomic_store_n(&ws_d_gen[t_block], cur_gen, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        if (p_id == 0) __scoped_atomic_store_n(&ws_d_gen[t_block], target, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     }
     __syncthreads();
 
@@ -295,9 +298,9 @@ __global__ void fused_shared_expert_persistent_mmac_kernel(
     const int lane = tid & 63;
     const int bid = blockIdx.x;  // 0..63
 
-    int cur_gen = 0;
+    int target = 0;
     if (tid == 0) {
-        cur_gen = __scoped_atomic_load_n(&ws_d_gen[0], __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + 1;
+        target = __scoped_atomic_load_n(&ws_d_gen[0], __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) + NUM_CTAS;
     }
 
     const int k_tile = bid % P_K;
@@ -440,15 +443,14 @@ __global__ void fused_shared_expert_persistent_mmac_kernel(
         }
     }
 
-    // ONE SINGLE GPU-side d_gen L2 barrier across all 64 CTAs!
+    // ONE SINGLE GPU-side cumulative L2 barrier across all 64 CTAs!
     __syncthreads();
     if (tid == 0) {
-        const int target = cur_gen * NUM_CTAS;
         __threadfence();
         __scoped_atomic_fetch_add(&ws_barrier[0], 1, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
-        while (__scoped_atomic_load_n(&ws_barrier[0], __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) < target) {}
+        while (static_cast<int>(__scoped_atomic_load_n(&ws_barrier[0], __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) - target) < 0) {}
         __threadfence();
-        if (bid == 0) __scoped_atomic_store_n(&ws_d_gen[0], cur_gen, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+        if (bid == 0) __scoped_atomic_store_n(&ws_d_gen[0], target, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
     }
     __syncthreads();
 
@@ -794,28 +796,84 @@ void fused_shared_expert_gated_forward(
     torch::Tensor ws_tile_cnt,
     torch::Tensor ws_barrier,
     torch::Tensor ws_d_gen) {
-    TORCH_CHECK(x.is_cuda() && w_gate_up.is_cuda() && w_down.is_cuda(), "Tensors must be on HCU");
+    TORCH_CHECK(x.is_cuda() && w_gate_up.is_cuda() && w_down.is_cuda() && out.is_cuda(),
+                "Tensors must be on HCU");
+    const auto dev = x.device();
+    TORCH_CHECK(w_gate_up.device() == dev && w_down.device() == dev && out.device() == dev,
+                "x, w_gate_up, w_down, out must be on the same device");
     TORCH_CHECK(x.dtype() == torch::kBFloat16 && w_gate_up.dtype() == torch::kBFloat16 &&
                 w_down.dtype() == torch::kBFloat16 && out.dtype() == torch::kBFloat16,
                 "All weight/activation tensors must be bfloat16");
-    TORCH_CHECK(x.is_contiguous() && w_gate_up.is_contiguous() && w_down.is_contiguous(),
+    TORCH_CHECK(x.is_contiguous() && w_gate_up.is_contiguous() && w_down.is_contiguous() &&
+                out.is_contiguous(),
                 "Tensors must be contiguous");
+    TORCH_CHECK(x.dim() == 2 && w_gate_up.dim() == 2 && w_down.dim() == 2 && out.dim() == 2,
+                "x, w_gate_up, w_down, out must be 2D");
     const int T = static_cast<int>(x.size(0));
     const int H = static_cast<int>(x.size(1));
     const int I = static_cast<int>(w_down.size(1));
     TORCH_CHECK(H == 2048, "Specialized for Qwen4-35B-A3B H=2048");
+    TORCH_CHECK(I == 128 || I == 256 || I == 512,
+                "I_local must be 128 (TP=4), 256 (TP=2), or 512 (replicated), got ", I);
     TORCH_CHECK(w_gate_up.size(0) == 2 * I && w_gate_up.size(1) == H, "w_gate_up shape mismatch");
     TORCH_CHECK(w_down.size(0) == H, "w_down shape mismatch");
+    TORCH_CHECK(out.size(0) == T && out.size(1) == H, "out shape mismatch");
     if (T == 0) return;
 
     const uint16_t* weg_ptr = nullptr;
     if (w_expert_gate.has_value() && w_expert_gate.value().numel() > 0) {
         auto weg = w_expert_gate.value();
-        TORCH_CHECK(weg.is_contiguous() && weg.dtype() == torch::kBFloat16 && weg.numel() == H,
-                    "w_expert_gate must be [1, H] bf16");
+        TORCH_CHECK(weg.is_cuda() && weg.device() == dev && weg.is_contiguous() &&
+                    weg.dtype() == torch::kBFloat16 && weg.numel() == H,
+                    "w_expert_gate must be contiguous [1, H] bf16 CUDA tensor on the same device");
         weg_ptr = reinterpret_cast<const uint16_t*>(weg.data_ptr());
     }
 
+    TORCH_CHECK(ws_h.is_cuda() && ws_h.device() == dev && ws_h.is_contiguous() &&
+                ws_h.dtype() == torch::kFloat32,
+                "ws_h must be contiguous float32 CUDA tensor on the same device");
+    TORCH_CHECK(ws_gu.is_cuda() && ws_gu.device() == dev && ws_gu.is_contiguous() &&
+                ws_gu.dtype() == torch::kFloat32,
+                "ws_gu must be contiguous float32 CUDA tensor on the same device");
+    TORCH_CHECK(ws_h_bf16.is_cuda() && ws_h_bf16.device() == dev && ws_h_bf16.is_contiguous() &&
+                ws_h_bf16.dtype() == torch::kBFloat16,
+                "ws_h_bf16 must be contiguous bfloat16 CUDA tensor on the same device");
+    TORCH_CHECK(ws_g.is_cuda() && ws_g.device() == dev && ws_g.is_contiguous() &&
+                ws_g.dtype() == torch::kFloat32,
+                "ws_g must be contiguous float32 CUDA tensor on the same device");
+    TORCH_CHECK(ws_tile_cnt.is_cuda() && ws_tile_cnt.device() == dev && ws_tile_cnt.is_contiguous() &&
+                ws_tile_cnt.dtype() == torch::kInt32,
+                "ws_tile_cnt must be contiguous int32 CUDA tensor on the same device");
+    TORCH_CHECK(ws_barrier.is_cuda() && ws_barrier.device() == dev && ws_barrier.is_contiguous() &&
+                ws_barrier.dtype() == torch::kInt32,
+                "ws_barrier must be contiguous int32 CUDA tensor on the same device");
+    TORCH_CHECK(ws_d_gen.is_cuda() && ws_d_gen.device() == dev && ws_d_gen.is_contiguous() &&
+                ws_d_gen.dtype() == torch::kInt32,
+                "ws_d_gen must be contiguous int32 CUDA tensor on the same device");
+
+    const int64_t ti_elems = static_cast<int64_t>(T) * I;
+    TORCH_CHECK(ws_g.numel() >= T, "ws_g too small");
+    if (T == 1) {
+        TORCH_CHECK(ws_h.numel() >= ti_elems, "ws_h too small");
+        TORCH_CHECK(ws_barrier.numel() >= 1 && ws_d_gen.numel() >= 1,
+                    "ws_barrier/ws_d_gen too small");
+    } else if (T <= 32) {
+        const int t_blks = (T <= 16) ? 1 : 2;
+        const int num_tiles = (I / 16) * t_blks;
+        const int pk = 64 / num_tiles;
+        TORCH_CHECK(ws_h_bf16.numel() >= ti_elems, "ws_h_bf16 too small");
+        TORCH_CHECK(ws_barrier.numel() >= 1 && ws_d_gen.numel() >= 1,
+                    "ws_barrier/ws_d_gen too small");
+        if (pk > 1) {
+            TORCH_CHECK(ws_gu.numel() >= static_cast<int64_t>(pk) * ti_elems * 2,
+                        "ws_gu too small");
+            TORCH_CHECK(ws_tile_cnt.numel() >= num_tiles, "ws_tile_cnt too small");
+        }
+    } else {
+        TORCH_CHECK(ws_h_bf16.numel() >= ti_elems, "ws_h_bf16 too small");
+    }
+
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(dev);
     auto stream = at::hip::getCurrentHIPStream().stream();
     const uint16_t* x_ptr = reinterpret_cast<const uint16_t*>(x.data_ptr());
     const uint16_t* wgu_ptr = reinterpret_cast<const uint16_t*>(w_gate_up.data_ptr());
@@ -921,9 +979,19 @@ __global__ void fused_expert_gate_scale_add_kernel(
 }
 
 void fused_silu_mul_bf16_forward(torch::Tensor gu, torch::Tensor out_h) {
+    TORCH_CHECK(gu.is_cuda() && out_h.is_cuda(), "gu and out_h must be CUDA tensors");
+    TORCH_CHECK(out_h.device() == gu.device(), "gu and out_h must be on the same device");
+    TORCH_CHECK(gu.is_contiguous() && out_h.is_contiguous(), "gu and out_h must be contiguous");
+    TORCH_CHECK(gu.dtype() == torch::kBFloat16 && out_h.dtype() == torch::kBFloat16,
+                "gu and out_h must be bfloat16");
+    TORCH_CHECK(gu.dim() == 2 && out_h.dim() == 2, "gu and out_h must be 2D");
     const int T = static_cast<int>(gu.size(0));
     const int I = static_cast<int>(out_h.size(1));
+    TORCH_CHECK(out_h.size(0) == T && gu.size(1) == 2 * I, "gu/out_h shape mismatch");
+    TORCH_CHECK(I > 0 && (I & 7) == 0 && I <= 512,
+                "I must be a multiple of 8 in (0, 512], got ", I);
     if (T == 0) return;
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(gu.device());
     auto stream = at::hip::getCurrentHIPStream().stream();
     hipLaunchKernelGGL(
         fused_silu_mul_bf16_kernel, dim3(T), dim3(64), 0, stream,
@@ -937,8 +1005,25 @@ void fused_expert_gate_scale_forward(
     torch::Tensor w_eg,
     torch::Tensor mlp,
     torch::Tensor out) {
+    TORCH_CHECK(x.is_cuda() && w_eg.is_cuda() && mlp.is_cuda() && out.is_cuda(),
+                "x, w_eg, mlp, out must be CUDA tensors");
+    const auto dev = x.device();
+    TORCH_CHECK(w_eg.device() == dev && mlp.device() == dev && out.device() == dev,
+                "x, w_eg, mlp, out must be on the same device");
+    TORCH_CHECK(x.is_contiguous() && w_eg.is_contiguous() && mlp.is_contiguous() &&
+                out.is_contiguous(),
+                "x, w_eg, mlp, out must be contiguous");
+    TORCH_CHECK(x.dtype() == torch::kBFloat16 && w_eg.dtype() == torch::kBFloat16 &&
+                mlp.dtype() == torch::kBFloat16 && out.dtype() == torch::kBFloat16,
+                "x, w_eg, mlp, out must be bfloat16");
+    TORCH_CHECK(x.dim() == 2 && mlp.dim() == 2 && out.dim() == 2, "x, mlp, out must be 2D");
     const int T = static_cast<int>(x.size(0));
+    TORCH_CHECK(x.size(1) == 2048 && mlp.size(0) == T && mlp.size(1) == 2048 &&
+                out.size(0) == T && out.size(1) == 2048,
+                "Specialized for H=2048 with matching [T, 2048] tensors");
+    TORCH_CHECK(w_eg.numel() == 2048, "w_eg must have 2048 elements");
     if (T == 0) return;
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(dev);
     auto stream = at::hip::getCurrentHIPStream().stream();
     hipLaunchKernelGGL(
         (fused_expert_gate_scale_add_kernel<false>), dim3(T), dim3(256), 0, stream,
@@ -956,16 +1041,38 @@ void fused_expert_gate_scale_add_forward(
     torch::Tensor mlp,
     c10::optional<torch::Tensor> routed_out,
     torch::Tensor out) {
+    TORCH_CHECK(x.is_cuda() && w_eg.is_cuda() && mlp.is_cuda() && out.is_cuda(),
+                "x, w_eg, mlp, out must be CUDA tensors");
+    const auto dev = x.device();
+    TORCH_CHECK(w_eg.device() == dev && mlp.device() == dev && out.device() == dev,
+                "x, w_eg, mlp, out must be on the same device");
+    TORCH_CHECK(x.is_contiguous() && w_eg.is_contiguous() && mlp.is_contiguous() &&
+                out.is_contiguous(),
+                "x, w_eg, mlp, out must be contiguous");
+    TORCH_CHECK(x.dtype() == torch::kBFloat16 && w_eg.dtype() == torch::kBFloat16 &&
+                mlp.dtype() == torch::kBFloat16 && out.dtype() == torch::kBFloat16,
+                "x, w_eg, mlp, out must be bfloat16");
+    TORCH_CHECK(x.dim() == 2 && mlp.dim() == 2 && out.dim() == 2, "x, mlp, out must be 2D");
     const int T = static_cast<int>(x.size(0));
+    TORCH_CHECK(x.size(1) == 2048 && mlp.size(0) == T && mlp.size(1) == 2048 &&
+                out.size(0) == T && out.size(1) == 2048,
+                "Specialized for H=2048 with matching [T, 2048] tensors");
+    TORCH_CHECK(w_eg.numel() == 2048, "w_eg must have 2048 elements");
     if (T == 0) return;
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(dev);
     auto stream = at::hip::getCurrentHIPStream().stream();
     if (routed_out.has_value() && routed_out.value().numel() > 0) {
+        const auto& r = routed_out.value();
+        TORCH_CHECK(r.is_cuda() && r.device() == dev && r.is_contiguous() &&
+                    r.dtype() == torch::kBFloat16 && r.dim() == 2 &&
+                    r.size(0) == T && r.size(1) == 2048,
+                    "routed_out must be contiguous [T, 2048] bfloat16 CUDA tensor on the same device");
         hipLaunchKernelGGL(
             (fused_expert_gate_scale_add_kernel<true>), dim3(T), dim3(256), 0, stream,
             reinterpret_cast<const uint16_t*>(x.data_ptr()),
             reinterpret_cast<const uint16_t*>(w_eg.data_ptr()),
             reinterpret_cast<const uint16_t*>(mlp.data_ptr()),
-            reinterpret_cast<const uint16_t*>(routed_out.value().data_ptr()),
+            reinterpret_cast<const uint16_t*>(r.data_ptr()),
             reinterpret_cast<uint16_t*>(out.data_ptr()),
             T);
     } else {

@@ -1,11 +1,14 @@
-// SPDX-License-Identifier: Apache-2.0
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // Pure HIP C++ single-launch fused EP route-mapping + MoE sorting kernel
 // for AITER INT8 ASM MoE.
 
 #include "moe_map_sort.h"
 
 #include <ATen/hip/HIPContext.h>
+#include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_runtime.h>
+#include <algorithm>
 #include <cstdint>
 
 namespace {
@@ -144,27 +147,61 @@ void moe_map_and_sort_fwd(
     int64_t local_num_experts,
     int64_t block_m) {
     TORCH_CHECK(topk_ids.is_cuda() && topk_ids.is_contiguous(), "topk_ids must be contiguous CUDA tensor");
-    TORCH_CHECK(topk_weights.is_cuda() && topk_weights.is_contiguous() && topk_weights.dtype() == torch::kFloat32,
-                "topk_weights must be contiguous float32 CUDA tensor");
+    const auto dev = topk_ids.device();
+    TORCH_CHECK(topk_weights.is_cuda() && topk_weights.device() == dev &&
+                topk_weights.is_contiguous() && topk_weights.dtype() == torch::kFloat32,
+                "topk_weights must be contiguous float32 CUDA tensor on the same device");
     TORCH_CHECK(topk_ids.dim() == 2 && topk_weights.dim() == 2, "topk_ids/weights must be 2D [M, K]");
     const int M = static_cast<int>(topk_ids.size(0));
     const int K = static_cast<int>(topk_ids.size(1));
+    TORCH_CHECK(topk_weights.size(0) == M && topk_weights.size(1) == K, "topk_weights shape mismatch");
     const int E_global = static_cast<int>(global_num_experts);
     const int E_local = static_cast<int>(local_num_experts);
     const int bm = static_cast<int>(block_m);
     TORCH_CHECK(E_global > 0 && E_global <= kMaxExperts, "global_num_experts must be in (0, 256]");
     TORCH_CHECK(E_local > 0 && E_local <= kMaxExperts, "local_num_experts must be in (0, 256]");
     TORCH_CHECK(bm > 0, "block_m must be positive");
+    TORCH_CHECK(sorted_token_ids.is_cuda() && sorted_token_ids.device() == dev &&
+                sorted_token_ids.is_contiguous() && sorted_token_ids.dtype() == torch::kInt32,
+                "sorted_token_ids must be contiguous int32 CUDA tensor on the same device");
+    TORCH_CHECK(sorted_weights.is_cuda() && sorted_weights.device() == dev &&
+                sorted_weights.is_contiguous() && sorted_weights.dtype() == torch::kFloat32,
+                "sorted_weights must be contiguous float32 CUDA tensor on the same device");
+    TORCH_CHECK(sorted_expert_ids.is_cuda() && sorted_expert_ids.device() == dev &&
+                sorted_expert_ids.is_contiguous() && sorted_expert_ids.dtype() == torch::kInt32,
+                "sorted_expert_ids must be contiguous int32 CUDA tensor on the same device");
+    TORCH_CHECK(tokens_positions_per_expert.is_cuda() && tokens_positions_per_expert.device() == dev &&
+                tokens_positions_per_expert.is_contiguous() &&
+                tokens_positions_per_expert.dtype() == torch::kInt32 &&
+                tokens_positions_per_expert.numel() >= 2 * E_local,
+                "tokens_positions_per_expert must be contiguous int32 CUDA tensor with >= 2*E_local elements");
+    TORCH_CHECK(num_valid_ids.is_cuda() && num_valid_ids.device() == dev &&
+                num_valid_ids.is_contiguous() && num_valid_ids.dtype() == torch::kInt32 &&
+                num_valid_ids.numel() >= 1,
+                "num_valid_ids must be contiguous int32 CUDA tensor with >= 1 element");
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(dev);
     if (M == 0) {
         num_valid_ids.zero_();
+        tokens_positions_per_expert.view({-1}).narrow(0, 0, 2 * E_local).zero_();
         return;
     }
+
+    const int64_t routes = static_cast<int64_t>(M) * K;
+    const int64_t active = std::min<int64_t>(routes, E_local);
+    const int64_t max_tiles = (routes - active) / bm + active;
+    const int64_t max_padded = max_tiles * bm;
+    TORCH_CHECK(sorted_token_ids.numel() >= max_padded, "sorted_token_ids capacity too small");
+    TORCH_CHECK(sorted_weights.numel() >= max_padded, "sorted_weights capacity too small");
+    TORCH_CHECK(sorted_expert_ids.numel() >= max_tiles, "sorted_expert_ids capacity too small");
 
     const bool has_map = expert_map.has_value() && expert_map->numel() > 0;
     const int32_t* em = nullptr;
     if (has_map) {
-        TORCH_CHECK(expert_map->is_cuda() && expert_map->is_contiguous() && expert_map->dtype() == torch::kInt32,
-                    "expert_map must be contiguous int32 CUDA tensor");
+        TORCH_CHECK(expert_map->is_cuda() && expert_map->device() == dev &&
+                    expert_map->is_contiguous() && expert_map->dtype() == torch::kInt32,
+                    "expert_map must be contiguous int32 CUDA tensor on the same device");
+        TORCH_CHECK(expert_map->numel() >= E_global,
+                    "expert_map length must be >= global_num_experts");
         em = expert_map->data_ptr<int32_t>();
     }
 

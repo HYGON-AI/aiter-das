@@ -670,7 +670,7 @@ def _get_shared_expert_ws(device: torch.device, T: int, I: int) -> tuple[Tensor,
         torch.empty((cap_t, 2 * I), dtype=torch.float32, device=device),
         torch.empty((cap_t, I), dtype=torch.bfloat16, device=device),
         torch.empty((cap_t,), dtype=torch.float32, device=device),
-        torch.zeros((1,), dtype=torch.int32, device=device),
+        torch.zeros((64,), dtype=torch.int32, device=device),
         torch.zeros((1,), dtype=torch.int32, device=device),
         torch.zeros((1,), dtype=torch.int32, device=device),
     )

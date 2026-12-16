@@ -8,7 +8,12 @@ import torch
 import torch.nn.functional as F
 
 import aiter
-from aiter.ops.moe_op import fused_bf16_topk_softmax, fused_moe_router_topk
+from aiter.ops.moe_op import (
+    _fused_moe_router_topk_forward,
+    _get_router_topk_ws,
+    fused_bf16_topk_softmax,
+    fused_moe_router_topk,
+)
 
 
 def _ref_topk_softmax(logits_bf16: torch.Tensor, top_k: int, renormalize: bool):
@@ -68,6 +73,64 @@ def test_fused_moe_router_topk_parity_and_graph():
         g.replay()
     torch.cuda.synchronize()
     assert torch.equal(gw, gw0) and torch.equal(gi, gi0)
+
+
+@pytest.mark.parametrize("T", [1, 4, 20, 64])
+def test_fused_moe_router_topk_cpp_paths(T: int):
+    """Exercise decode GEMV (T<=2) and split-K MMAC (P_K=4/2/1) C++ router kernels."""
+    torch.manual_seed(500 + T)
+    device = torch.device("cuda")
+    E, H = 256, 2048
+    x = torch.randn((T, H), device=device, dtype=torch.bfloat16) * 0.5
+    w = torch.randn((E, H), device=device, dtype=torch.bfloat16) * 0.05
+    ref_w, ref_ids = _ref_topk_softmax(F.linear(x, w), top_k=8, renormalize=True)
+
+    out_w = torch.empty((T, 8), dtype=torch.float32, device=device)
+    out_ids = torch.empty((T, 8), dtype=torch.int32, device=device)
+    ws_logits, ws_counters = _get_router_topk_ws(device, T, E)
+    _fused_moe_router_topk_forward(x, w, out_w, out_ids, ws_logits, ws_counters, 8, True, True)
+    torch.cuda.synchronize()
+    assert (out_w - ref_w).abs().max().item() < 2e-2
+
+
+def test_fused_moe_router_topk_input_validation():
+    device = torch.device("cuda")
+    T, E, H = 8, 256, 2048
+    x = torch.randn((T, H), device=device, dtype=torch.bfloat16)
+    w = torch.randn((E, H), device=device, dtype=torch.bfloat16)
+    ow = torch.empty((T, 8), dtype=torch.float32, device=device)
+    oi = torch.empty((T, 8), dtype=torch.int32, device=device)
+    ws_l, ws_c = _get_router_topk_ws(device, T, E)
+
+    # E < top_k
+    with pytest.raises(RuntimeError):
+        _fused_moe_router_topk_forward(
+            x, torch.randn((4, H), device=device, dtype=torch.bfloat16),
+            ow, oi, ws_l, ws_c, 8, True, True,
+        )
+    # Undersized ws_logits (T=8 -> P_K=4 -> needs 4*8*256=8192 floats)
+    with pytest.raises(RuntimeError):
+        _fused_moe_router_topk_forward(
+            x, w, ow, oi, torch.empty((1024,), dtype=torch.float32, device=device), ws_c,
+            8, True, True,
+        )
+    # Undersized ws_counters (T=32 -> needs 2)
+    x32 = torch.randn((32, H), device=device, dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError):
+        _fused_moe_router_topk_forward(
+            x32, w,
+            torch.empty((32, 8), dtype=torch.float32, device=device),
+            torch.empty((32, 8), dtype=torch.int32, device=device),
+            ws_l, torch.zeros((1,), dtype=torch.int32, device=device),
+            8, True, True,
+        )
+    # Bad output shape for fused_bf16_topk_softmax
+    with pytest.raises(RuntimeError):
+        fused_bf16_topk_softmax(
+            torch.randn((T, E), device=device, dtype=torch.bfloat16),
+            topk_weights=torch.empty((T, 4), dtype=torch.float32, device=device),
+            topk_ids=oi,
+        )
 
 
 def run_benchmark():

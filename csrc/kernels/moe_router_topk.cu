@@ -1,8 +1,11 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 #include "moe_router_topk.h"
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <torch/extension.h>
 #include <ATen/hip/HIPContext.h>
+#include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <cstdint>
 #include <cmath>
 #include <cfloat>
@@ -503,31 +506,56 @@ void fused_moe_router_topk_forward(
     int64_t top_k,
     bool renormalize,
     bool bf16_round_logits) {
-    TORCH_CHECK(x.is_cuda() && weight.is_cuda(), "x and weight must be on HCU");
+    TORCH_CHECK(x.is_cuda() && weight.is_cuda() && topk_weights.is_cuda() && topk_ids.is_cuda(),
+                "x, weight, topk_weights, topk_ids must be on HCU");
+    const auto dev = x.device();
+    TORCH_CHECK(weight.device() == dev && topk_weights.device() == dev && topk_ids.device() == dev,
+                "x, weight, topk_weights, topk_ids must be on the same device");
     TORCH_CHECK(x.dtype() == torch::kBFloat16 && weight.dtype() == torch::kBFloat16,
                 "x and weight must be bfloat16");
-    TORCH_CHECK(x.is_contiguous() && weight.is_contiguous(), "x and weight must be contiguous");
+    TORCH_CHECK(topk_weights.dtype() == torch::kFloat32 && topk_ids.dtype() == torch::kInt32,
+                "topk_weights must be float32 and topk_ids must be int32");
+    TORCH_CHECK(x.is_contiguous() && weight.is_contiguous() &&
+                topk_weights.is_contiguous() && topk_ids.is_contiguous(),
+                "Tensors must be contiguous");
+    TORCH_CHECK(x.dim() == 2 && weight.dim() == 2 && topk_weights.dim() == 2 && topk_ids.dim() == 2,
+                "x, weight, topk_weights, topk_ids must be 2D");
     const int T = static_cast<int>(x.size(0));
     const int H = static_cast<int>(x.size(1));
     const int E = static_cast<int>(weight.size(0));
-    TORCH_CHECK(weight.size(1) == H && E <= 512 && top_k == 8, "Invalid router shape");
+    TORCH_CHECK(weight.size(1) == H && top_k == 8 && E >= top_k && E <= 512, "Invalid router shape");
+    TORCH_CHECK(topk_weights.size(0) == T && topk_weights.size(1) == top_k &&
+                topk_ids.size(0) == T && topk_ids.size(1) == top_k,
+                "topk_weights/topk_ids shape mismatch");
     if (T == 0) return;
 
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(dev);
     auto stream = at::hip::getCurrentHIPStream().stream();
     const uint16_t* x_ptr = reinterpret_cast<const uint16_t*>(x.data_ptr());
     const uint16_t* w_ptr = reinterpret_cast<const uint16_t*>(weight.data_ptr());
     float* out_w = topk_weights.data_ptr<float>();
     int32_t* out_id = topk_ids.data_ptr<int32_t>();
-    float* ws_l = ws_logits.numel() > 0 ? ws_logits.data_ptr<float>() : nullptr;
-    int32_t* ws_c = ws_counters.numel() > 0 ? ws_counters.data_ptr<int32_t>() : nullptr;
 
     if (H == 2048) {
+        TORCH_CHECK(ws_logits.is_cuda() && ws_logits.device() == dev && ws_logits.is_contiguous() &&
+                    ws_logits.dtype() == torch::kFloat32,
+                    "ws_logits must be contiguous float32 CUDA tensor on the same device");
+        TORCH_CHECK(ws_counters.is_cuda() && ws_counters.device() == dev && ws_counters.is_contiguous() &&
+                    ws_counters.dtype() == torch::kInt32,
+                    "ws_counters must be contiguous int32 CUDA tensor on the same device");
+        const int pk = (T <= 2) ? 1 : ((T <= 16) ? 4 : ((T <= 48) ? 2 : 1));
+        const int64_t need_logits = static_cast<int64_t>(pk) * T * E;
+        const int64_t need_counters = (T <= 2) ? 1 : ((T + 15) / 16);
+        TORCH_CHECK(ws_logits.numel() >= need_logits, "ws_logits too small");
+        TORCH_CHECK(ws_counters.numel() >= need_counters, "ws_counters too small");
+        float* ws_l = ws_logits.data_ptr<float>();
+        int32_t* ws_c = ws_counters.data_ptr<int32_t>();
         if (renormalize && bf16_round_logits)       dispatch_router_h<2048, 8, true, true>(x_ptr, w_ptr, out_w, out_id, ws_l, ws_c, T, E, stream);
         else if (renormalize && !bf16_round_logits) dispatch_router_h<2048, 8, true, false>(x_ptr, w_ptr, out_w, out_id, ws_l, ws_c, T, E, stream);
         else if (!renormalize && bf16_round_logits) dispatch_router_h<2048, 8, false, true>(x_ptr, w_ptr, out_w, out_id, ws_l, ws_c, T, E, stream);
         else                                        dispatch_router_h<2048, 8, false, false>(x_ptr, w_ptr, out_w, out_id, ws_l, ws_c, T, E, stream);
     } else {
-        TORCH_CHECK(H % 8 == 0, "H must be multiple of 8");
+        TORCH_CHECK(H > 0 && H % 8 == 0, "H must be a positive multiple of 8");
         size_t smem_bytes = static_cast<size_t>(E) * sizeof(float);
         if (renormalize && bf16_round_logits)       hipLaunchKernelGGL((fused_moe_router_topk_generic_kernel<8, true, true>), dim3(T), dim3(256), smem_bytes, stream, x_ptr, w_ptr, out_w, out_id, T, E, H);
         else if (renormalize && !bf16_round_logits) hipLaunchKernelGGL((fused_moe_router_topk_generic_kernel<8, true, false>), dim3(T), dim3(256), smem_bytes, stream, x_ptr, w_ptr, out_w, out_id, T, E, H);
@@ -648,12 +676,27 @@ void fused_bf16_topk_softmax_forward(
     torch::Tensor topk_ids,
     int64_t top_k,
     bool renormalize) {
-    TORCH_CHECK(logits_bf16.is_cuda() && logits_bf16.dtype() == torch::kBFloat16 && logits_bf16.is_contiguous());
+    TORCH_CHECK(logits_bf16.is_cuda() && logits_bf16.dtype() == torch::kBFloat16 &&
+                logits_bf16.is_contiguous() && logits_bf16.dim() == 2,
+                "logits_bf16 must be contiguous 2D bfloat16 CUDA tensor");
+    TORCH_CHECK(topk_weights.is_cuda() && topk_weights.is_contiguous() &&
+                topk_weights.dtype() == torch::kFloat32 && topk_weights.dim() == 2,
+                "topk_weights must be contiguous 2D float32 CUDA tensor");
+    TORCH_CHECK(topk_ids.is_cuda() && topk_ids.is_contiguous() &&
+                topk_ids.dtype() == torch::kInt32 && topk_ids.dim() == 2,
+                "topk_ids must be contiguous 2D int32 CUDA tensor");
+    const auto dev = logits_bf16.device();
+    TORCH_CHECK(topk_weights.device() == dev && topk_ids.device() == dev,
+                "logits_bf16, topk_weights, topk_ids must be on the same device");
     const int T = static_cast<int>(logits_bf16.size(0));
     const int E = static_cast<int>(logits_bf16.size(1));
     TORCH_CHECK(E == 256 && top_k == 8, "Specialized for E=256, top_k=8");
+    TORCH_CHECK(topk_weights.size(0) == T && topk_weights.size(1) == top_k &&
+                topk_ids.size(0) == T && topk_ids.size(1) == top_k,
+                "topk_weights/topk_ids shape mismatch");
     if (T == 0) return;
 
+    const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(dev);
     auto stream = at::hip::getCurrentHIPStream().stream();
     const uint16_t* l_ptr = reinterpret_cast<const uint16_t*>(logits_bf16.data_ptr());
     float* ow = topk_weights.data_ptr<float>();
