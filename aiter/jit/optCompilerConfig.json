@@ -325,6 +325,28 @@
             "f'{CK_DIR}/example_hcu/ck_tile/02_layernorm2d/generate.py --api fwd --gen_blobs --working_path {{}}'"
         ]
     },
+    "module_skinny_lm_head": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/skinny_lm_head_pybind.cpp'",
+            "f'{AITER_CSRC_DIR}/kernels/skinny_lm_head.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'"
+        ],
+        "flags_extra_hip": [
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'",
+            "'-mllvm -enable-post-misched=1'"
+        ],
+        "prefer_hipcc": true,
+        "extra_ldflags": "None",
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/kernels'"
+        ],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
     "module_gdn_ck": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/ck_gdn_pybind.cpp'",
