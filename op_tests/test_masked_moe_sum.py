@@ -87,6 +87,25 @@ def test_masked_moe_sum_short_expert_map_raises():
         masked_moe_sum(second, topk_ids, short_emap, out, E_global)
 
 
+def test_masked_moe_sum_large_m_exceeds_grid_y():
+    """Verify M > 65535 succeeds without hitting HIP grid.y limit (M is mapped to grid.x)."""
+    device = torch.device("cuda")
+    M, top_k, H, E_global = 65537, 2, 16, 8
+    second = torch.randn((M, top_k, H), device=device, dtype=torch.bfloat16)
+    topk_ids = torch.randint(0, E_global, (M, top_k), device=device, dtype=torch.int32)
+    emap = torch.tensor([0, 1, 2, 3, -1, -1, -1, -1], device=device, dtype=torch.int32)
+    out = torch.full((M, H), float("nan"), device=device, dtype=torch.bfloat16)
+
+    masked_moe_sum(second, topk_ids, emap, out, E_global)
+    torch.cuda.synchronize()
+
+    local_mask = emap[topk_ids.to(torch.int64)] >= 0
+    clean = torch.where(local_mask.unsqueeze(-1), second, torch.zeros_like(second))
+    ref = clean.float().sum(dim=1).to(torch.bfloat16)
+    assert not torch.isnan(out).any()
+    assert torch.equal(out, ref)
+
+
 def run_benchmark():
     device = torch.device("cuda")
     top_k, H, E_global, E_local = 8, 2048, 256, 128

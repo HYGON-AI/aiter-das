@@ -8,6 +8,7 @@
 
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
+#include <c10/hip/HIPException.h>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <hip/hip_fp16.h>
@@ -58,8 +59,8 @@ void masked_moe_sum_vec8_kernel(
     int top_k,
     int H,
     int global_num_experts) {
-    const int m = blockIdx.y;
-    const int h_base = (blockIdx.x * 64 + threadIdx.x) * 8;
+    const int m = blockIdx.x;
+    const int h_base = (blockIdx.y * 64 + threadIdx.x) * 8;
     if (m >= M || h_base >= H) return;
 
     float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -121,7 +122,7 @@ void masked_moe_sum(
     TORCH_CHECK(output.size(0) == M && output.size(1) == H, "output shape mismatch");
     TORCH_CHECK((H & 7) == 0, "H must be a multiple of 8");
     TORCH_CHECK(global_num_experts > 0, "global_num_experts must be positive");
-    if (M == 0) return;
+    if (M == 0 || H == 0) return;
 
     int ids_is_i64 = 0;
     if (topk_ids.dtype() == torch::kInt64) {
@@ -144,7 +145,9 @@ void masked_moe_sum(
 
     const at::hip::OptionalHIPGuardMasqueradingAsCUDA device_guard(dev);
     auto stream = at::hip::getCurrentHIPStream().stream();
-    const dim3 grid((H + 511) / 512, M);
+    const int h_blocks = (H + 511) / 512;
+    TORCH_CHECK(h_blocks <= 65535, "H exceeds HIP grid.y limit");
+    const dim3 grid(M, h_blocks);
     const dim3 block(64);
     const auto* sec_p = reinterpret_cast<const uint16_t*>(input.data_ptr());
     auto* out_p = reinterpret_cast<uint16_t*>(output.data_ptr());
@@ -161,6 +164,7 @@ void masked_moe_sum(
             grid, block, 0, stream,
             sec_p, topk_ids.data_ptr(), ids_is_i64, emap_p, out_p, M, top_k, H, E);
     }
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 }  // namespace moe

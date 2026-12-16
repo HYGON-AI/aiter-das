@@ -6,6 +6,7 @@
 #include <torch/extension.h>
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
+#include <c10/hip/HIPException.h>
 #include <cstdint>
 #include <cmath>
 #include <cfloat>
@@ -482,6 +483,7 @@ void dispatch_router_h(
         // 2-Way Inter-CTA Split-K MMAC -> 64..96 CUs saturated!
         int e_tiles = (E + 15) / 16;
         int t_blocks = (T + 15) / 16;
+        TORCH_CHECK(t_blocks <= 65535, "T exceeds HIP grid.y limit");
         hipLaunchKernelGGL(
             (fused_moe_router_mmac_splitk_kernel<H, 2, TOPK, RENORM, BF16_ROUND>),
             dim3(e_tiles, t_blocks, 2), dim3(256), 0, stream,
@@ -489,6 +491,7 @@ void dispatch_router_h(
     } else {
         int e_tiles = (E + 15) / 16;
         int t_blocks = (T + 15) / 16;
+        TORCH_CHECK(t_blocks <= 65535, "T exceeds HIP grid.y limit");
         hipLaunchKernelGGL(
             (fused_moe_router_mmac_splitk_kernel<H, 1, TOPK, RENORM, BF16_ROUND>),
             dim3(e_tiles, t_blocks, 1), dim3(256), 0, stream,
@@ -562,6 +565,7 @@ void fused_moe_router_topk_forward(
         else if (!renormalize && bf16_round_logits) hipLaunchKernelGGL((fused_moe_router_topk_generic_kernel<8, false, true>), dim3(T), dim3(256), smem_bytes, stream, x_ptr, w_ptr, out_w, out_id, T, E, H);
         else                                        hipLaunchKernelGGL((fused_moe_router_topk_generic_kernel<8, false, false>), dim3(T), dim3(256), smem_bytes, stream, x_ptr, w_ptr, out_w, out_id, T, E, H);
     }
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 struct __align__(8) bf16x4 {
@@ -707,6 +711,7 @@ void fused_bf16_topk_softmax_forward(
     } else {
         hipLaunchKernelGGL((fused_bf16_topk_softmax_256_kernel<8, false>), dim3(blocks), dim3(256), 0, stream, l_ptr, ow, oi, T);
     }
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 }  // namespace moe

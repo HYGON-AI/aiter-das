@@ -9,6 +9,7 @@
 
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
+#include <c10/hip/HIPException.h>
 #include <hip/hip_runtime.h>
 #include <hip/hip_bfloat16.h>
 #include <cstdint>
@@ -224,6 +225,7 @@ void fused_silu_mul_per_token_quant_int8(
                            dim3((rows + kThreads / 32 - 1) / (kThreads / 32)), dim3(kThreads), 0, s,
                            gi, qo, so, rows, inter);
     }
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 }  // namespace moe

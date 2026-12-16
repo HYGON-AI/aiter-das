@@ -6,6 +6,7 @@
 #include <torch/extension.h>
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
+#include <c10/hip/HIPException.h>
 #include <cstdint>
 #include <cmath>
 
@@ -772,10 +773,12 @@ void dispatch_shared_expert(
             ws_tile_cnt, ws_barrier, ws_d_gen, T);
     } else {
         int t_blocks = (T + 15) / 16;
+        TORCH_CHECK(t_blocks <= 65535, "T exceeds HIP grid.y limit");
         hipLaunchKernelGGL(
             (fused_shared_expert_stage1_mmac_kernel<H, I>),
             dim3(I / 16, t_blocks), dim3(256), 0, stream,
             x_ptr, wgu_ptr, weg_ptr, ws_h_bf16, ws_g, T);
+        C10_HIP_CHECK(hipGetLastError());
         hipLaunchKernelGGL(
             (fused_shared_expert_stage2_mmac_kernel<H, I>),
             dim3(H / 64, t_blocks), dim3(256), 0, stream,
@@ -896,6 +899,7 @@ void fused_shared_expert_gated_forward(
     } else {
         TORCH_CHECK(false, "I_local must be 128 (TP=4), 256 (TP=2), or 512 (replicated), got ", I);
     }
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 // ============================================================================
@@ -998,6 +1002,7 @@ void fused_silu_mul_bf16_forward(torch::Tensor gu, torch::Tensor out_h) {
         reinterpret_cast<const uint16_t*>(gu.data_ptr()),
         reinterpret_cast<uint16_t*>(out_h.data_ptr()),
         T, I);
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 void fused_expert_gate_scale_forward(
@@ -1033,6 +1038,7 @@ void fused_expert_gate_scale_forward(
         static_cast<const uint16_t*>(nullptr),
         reinterpret_cast<uint16_t*>(out.data_ptr()),
         T);
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 void fused_expert_gate_scale_add_forward(
@@ -1085,6 +1091,7 @@ void fused_expert_gate_scale_add_forward(
             reinterpret_cast<uint16_t*>(out.data_ptr()),
             T);
     }
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 }  // namespace moe

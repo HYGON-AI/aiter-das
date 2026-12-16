@@ -7,6 +7,7 @@
 
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
+#include <c10/hip/HIPException.h>
 #include <hip/hip_runtime.h>
 #include <algorithm>
 #include <cstdint>
@@ -238,6 +239,7 @@ void moe_map_and_sort_fwd(
     } else {
         TORCH_CHECK(false, "topk_ids must be int32 or int64");
     }
+    C10_HIP_CHECK(hipGetLastError());
 }
 
 }  // namespace moe
