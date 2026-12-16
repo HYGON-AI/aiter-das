@@ -1,1170 +1,1078 @@
-# AITER算子
+# AITER 算子库说明
 
-# 1. AITER 简介
+## AITER 简介
 
-AI Tensor Engine for ROCm (AITER) 是针对 ROCm（Radeon Open Compute）生态系统推出的核心底层架构与计算引擎，专门用于加速人工智能（尤其是深度学习）中的张量计算。
+AITER（AI Tensor Engine for ROCm）是服务深度学习的高性能张量算子库。面向 HCU 生态适配和优化大模型推理中的计算与多卡通信等算子。开发者可以在 PyTorch 模型中直接调用这些算子，也可以将它们集成到 vLLM、SGLang 等推理框架中。
 
-AITER 作为 AI 张量计算引擎，可通过 C++ / PyTorch API 统一整合 CK、Triton、ASM、HIP 等底层加速能力，最大化 HCU 硬件性能。
+AITER 通过 PyTorch 接口封装 HIP C++、Composable Kernel（CK）、Triton 和汇编（ASM）等底层实现。HCU 版本使用 DTK 工具链构建原生算子，既可以在制作 wheel 时预编译，也可以在首次调用时按需编译（JIT）。
 
-## 1.1 编译安装
+**快速上手**　已有 wheel 时，按 [1.2 节安装](#wheel) 后运行 [1.4 节的自检示例](#quickstart)。需要从源码编译或修改算子时，请从 [1.3 节](#source) 开始。
 
-1\. 代码仓库初始化
+## 目录
 
-AITER 算子库依赖 CK、moe\_c 子模块，首次使用必须初始化子模块：
+| 章节 | 适用场景 |
+|---|---|
+| [1. 安装与首次调用](#install) | 环境检查、安装 wheel、源码编译、开发安装及首次运行 |
+| [2. MoE](#moe) | 选择专家、重排 token、准备权重、运行专家并合并输出 |
+| [3. 归一化与 RoPE](#norm) | LayerNorm、RMSNorm、残差与量化融合、旋转位置编码 |
+| [4. 激活](#activation) | 门控激活、按专家平滑量化、Softmax |
+| [5. TopK 与索引](#topk) | 逐行选择、池化选择、候选索引到缓存位置的映射 |
+| [6. 量化](#quant) | 按张量、逐 token、分组量化及转置 |
+| [7. MQA](#mqa) | 连续和分页 Key 的多头加权打分 |
+| [8. FLA 与 GDN](#fla) | 分块预填充、递推解码、状态池更新 |
+| [9. KV Cache](#cache) | 缓存写入、融合位置编码与量化、生成页表 |
+| [10. mHC](#mhc) | 将多路残差接入层计算，再混合层输出 |
+| [11. 采样](#sampling) | 从 logits 或归一化概率生成 token |
+| [12. 多卡通信](#comm) | 两进程初始化、拼接、求和、归约切分与资源释放 |
 
-```Bash
-git submodule update --init
+<a id="install"></a>
+
+## 1. 安装与首次调用
+
+### 1.1 准备环境
+
+在 Linux 上使用 Python 3.10 或更新版本。先在目标 Python 环境中安装与本机驱动、DTK 匹配的 PyTorch 和 Triton。HCU 版 PyTorch 也使用 `torch.cuda` 和 `device="cuda"`。以下命令均在同一个已激活的环境中执行。
+
+```bash
+python -V
+python -m pip --version
+python - <<'PY'
+import sys
+import torch
+assert sys.version_info >= (3, 10)
+assert torch.cuda.is_available(), "请先检查驱动、设备可见性和 PyTorch 安装"
+print(sys.executable, torch.__version__, torch.version.hip)
+print(torch.cuda.get_device_name(0), torch.cuda.get_device_properties(0).gcnArchName)
+PY
 ```
 
-2\. 清理历史编译产物
+<a id="wheel"></a>
 
-若存在旧版本编译 / 安装文件，需先彻底清理，避免冲突：
+### 1.2 安装已有 wheel
 
-```Bash
-cd aiter
-rm -rf aiter/jit/aiter_.so
-rm -rf aiter/jit/build
-rm -rf aiter/jit/*.so
-rm -rf aiter/jit/jit/build
-rm -rf build
-rm -rf aiter.egg-info
-rm -rf aiter_meta
-# 卸载旧版 aiter
-pip uninstall aiter -y
+选用匹配系统、Python、PyTorch、DTK 和目标设备的构建。按提示输入实际 wheel 文件的绝对路径。安装后直接进入 [首次调用](#quickstart)。
+
+```bash
+{
+    read -r -p "wheel 文件的绝对路径 " WHEEL
+    python -m pip install "$WHEEL" && python -m pip show aiter
+}
 ```
 
-3\. 开发模式安装
+<a id="source"></a>
 
-根据目标 GPU 架构指定编译参数，以 **develop 模式** 安装：
+### 1.3 从源码构建或开发安装
 
-```Bash
-GPU_ARCHS="gfx936;gfx938" python setup.py develop
+在含 `setup.py` 和 `rebuild_aiter.sh` 的仓库根目录操作。编译需要 DTK 开发工具链、头文件和子模块。已取得完整源码和子模块时可跳过 Git 初始化。使用 Triton MoE 后端时还需安装与环境匹配的 `boltops`。
+
+```bash
+git submodule sync --recursive
+git submodule update --init --recursive
+python -m pip install -r requirements.txt
+python -m pip install "setuptools==79.0.1" "setuptools_scm[toml]==10.2.1" \
+    "ninja==1.11.1" wheel packaging
+export PYTHON="$(command -v python)"
+export GPU_ARCHS="gfx936;gfx938"
 ```
 
-4\. 编译whl安装包
+`GPU_ARCHS` 可只填目标架构，例如 `gfx938`。多架构用引号包住，以分号分隔。下面两种方式按需选择。
 
-```Python
-PYTHONUNBUFFERED=1 GPU_ARCHS="gfx936;gfx938" PREBUILD_KERNELS=1 AITER_PREBUILD_LOG_PROGRESS=1 python setup.py bdist_wheel
+#### 构建 wheel
+
+```bash
+bash rebuild_aiter.sh wheel
+ls -lt dist/*.whl
 ```
 
-上述命令执行成功后会在源码 dist 路径下生成aiter whl安装包；
+脚本会清理旧编译产物并预编译模块，将新 wheel 放入 `dist/`。该目录可能有历史版本，请按本次日志和文件名选择产物，再按 [1.2](#wheel) 安装。构建期间可通过 `AITER_PREBUILD_THREADS` 和 `AITER_NINJA_JOBS` 降低并发，减少内存占用。完整日志路径由脚本的 `Build log` 输出给出。
 
-用户需要快速编译，也可参考rebuild\_aiter.sh，一键编译。
+#### 可编辑安装
 
-## 1.2 运行
-
-1\. 开发模式
-
-在aiter源码中可以直接运行相关的测试程序，比如
-
-```Bash
-python op_tests/ci_tests/test_aiter_moe_with_config_w8a8_channelwise.py
+```bash
+bash rebuild_aiter.sh develop
 ```
 
-2\. whl包安装模式
+该命令会卸载当前环境中已安装的 AITER，再将当前源码以可编辑方式安装。它保留旧编译产物，缺失的模块按需编译。如需运行额外的源码测试，可在仓库根目录运行下面的 MoE 配置用例。此命令依赖源码中的测试文件，安装 wheel 后直接用 1.4 节自检即可。
 
-可先将测试代码的路径导出为python执行路径，再运行：
-
-```Bash
-export PYTHONPATH=. python op_tests/ci_tests/test_aiter_moe_with_config_w8a8_channelwise.py
-```
-
-或者：
-
-```Bash
+```bash
 python -m op_tests.ci_tests.test_aiter_moe_with_config_w8a8_channelwise
 ```
 
-3\. 环境变量使用
+<a id="quickstart"></a>
 
-**AITER\_LOG\_MORE**：打印aiter关键内部信息与参数
+### 1.4 验证安装与计算结果
 
-**AITER\_LOG\_OP\_PARAM**：打印关键算子的参数信息，如aiter\_moe
+切换到源码目录之外，避免当前目录或 `PYTHONPATH` 中的另一份源码遮蔽安装结果。运行下面的独立示例。wheel 安装应指向目标环境的安装目录，可编辑安装应指向选定的源码目录。
 
-示例：
-
-```Bash
-AITER_LOG_OP_PARAM=1  python op_tests/ci_tests/test_aiter_moe_with_config_w8a8_channelwise.py
+```bash
+cd "$(mktemp -d)"
+env -u PYTHONPATH python - <<'PY'
+import sys
+import aiter
+print(sys.executable, aiter.__file__)
+PY
 ```
 
-# 2. MoE
+以下代码可保存为 `check_aiter.py` 并用 `env -u PYTHONPATH python check_aiter.py` 运行。`silu_and_mul` 将输入按最后一维平分，计算 `SiLU(gate) * up`。结果直接写入调用者分配的 `out`。
 
-**混合专家模型（Mixture of Experts, MoE）** 是一种通过**稀疏激活**机制实现模型容量大幅扩展的神经网络架构。它的核心思想是：用多个小的"专家"网络替代单一巨大的稠密网络，每次只激活其中少数几个专家来处理输入。核心依托 **Token 路由重排 + 两阶段融合GEMM** 实现高效稀疏计算，支持多后端、多精度量化与专家并行，可完整覆盖大模型推理全场景。
+```python
+import torch
+import aiter
 
-MoE 层主要由两部分组成：
-
-- **门控网络（Gating / Router）**
-  - 作用：决定每个输入 token 应该交给哪些专家处理。
-  - 典型操作：对输入做线性投影 → Softmax → 选出 Top-K 个专家及其权重。
-- **专家网络（Experts）**
-  - 通常是结构相同、参数独立的前馈网络（FFN）。
-  - 每个专家只处理被分配到的 token，未被激活的专家不参与计算。
-
-**核心优势：稀疏激活**
-
-MoE 可以拥有极大的总参数量（从而具备极高的知识容量和上限），但在实际推理或训练时，只消耗极小的激活参数量计算资源，其余专家处于休眠状态，实现性能与效率的权衡。
-
-## 2.1 算子调用关系
-
-用户使用的最主要的两个moe接口是\*\*`get_aiter_moe_config`**和**`aiter_moe`\*\*，根据 `get_aiter_moe_config` 返回的 `moe_cfg.solution_type`，`aiter_moe` 会走入以下三条路径之一：
-
-### 路径 A: moe\_c 后端
-
-```
-aiter_moe(...)
-└── moe_c_fused_experts(...)
-    ├── (inplace/outplace 分支)
-    └── fused_experts_impl_marlin(...)
-        ├── moe_align_block_size(...) / moe_sorting_ck(...)
-        │   └── aiter.moe_sorting_fwd(...)     
-        ├── invoke_fused_moe_kernel_marlin(...)
-        │   └── aiter.moe_c_moe_gemm_marlin_w4a16(...)   # W4A16 Marlin kernel (GEMM1)
-        ├── moe_c_silu_and_mul(...)            
-        ├── invoke_fused_moe_kernel_marlin(...)
-        │   └── aiter.moe_c_moe_gemm_marlin_w4a16(...)   # W4A16 Marlin kernel (GEMM2)
-        └── triton_moe_sum(...) / moe_c_moe_sum(...)     # reduce
+x = torch.linspace(-1, 1, 1024, dtype=torch.float16, device="cuda").view(1, 1024)
+out = torch.empty((1, 512), dtype=x.dtype, device=x.device)
+aiter.silu_and_mul(out, x)
+gate, up = x.float().chunk(2, dim=-1)
+reference = (torch.nn.functional.silu(gate) * up).to(x.dtype)
+torch.testing.assert_close(out, reference, rtol=1e-3, atol=1e-3)
+print("AITER 自检通过", tuple(out.shape), out.dtype)
 ```
 
-### 路径 B: ASM 后端
+预期打印 `AITER 自检通过 (1, 512) torch.float16`。仅导入成功时还没有验证设备上的计算。首次调用缺少预编译产物的模块时可能触发即时编译（JIT），需要可用的编译工具链和可写缓存。
 
-```
-aiter_moe(...)
-└── fused_experts_asm_impl(...)
-    ├── moe_sorting_ck(...)
-    │   └── aiter.moe_sorting_fwd(...)
-    ├── aiter.asm_fmoe_stage1(...)           # ASM GEMM1
-    ├── triton_silu_and_mul(...)             # Triton activation
-    ├── aiter.asm_fmoe_stage2(...)           # ASM GEMM2
-    └── triton_moe_sum(...)                  # Triton reduce
-```
+### 1.5 运行与排查
 
-### 路径 C: Triton 后端
+| 现象 | 检查方法 |
+|---|---|
+| 安装后找不到接口 | 对照 `python -m pip show aiter`、`sys.executable` 和 `aiter.__file__`，确认安装与执行使用同一环境。 |
+| 源码安装后 MoE 导入时报缺少函数 | 在仓库根目录检查 `git submodule status --recursive`。若子模块未初始化或版本偏离主仓库记录，先保留本地改动，再按 1.3 节同步到匹配版本。 |
+| 首次调用触发编译 | 在启动 Python 前设置 `AITER_LOG_MORE=1` 查看构建细节。切换工具链或版本时可将 `AITER_JIT_DIR` 指向新的可写目录。 |
+| 需要核对 MoE 参数 | 启动进程前设置 `AITER_LOG_OP_PARAM=1`，检查实际传入的形状、类型和配置。 |
 
-```
-aiter_moe(...)
-└── fused_experts_impl(...)                 # from ops.triton.fused_moe
-    ├── moe_sorting_ck(...)
-    │   └── aiter.moe_sorting_fwd(...)
-    ├── invoke_fused_moe_kernel(...)        # from ops.triton.moe_op.fused_moe
-    │   └── fused_moe_kernel(...)           # Triton JIT kernel (GEMM1)
-    ├── _apply_activation(...)              # Triton silu_and_mul
-    ├── invoke_fused_moe_kernel(...)
-    │   └── fused_moe_kernel(...)           # Triton JIT kernel (GEMM2)
-    └── triton_moe_sum(...)                 # Triton JIT reduce
-```
+除特别说明的标量或元数据外，同一次调用的输入和输出都放在同一张卡上。`FP16`、`BF16`、`FP32` 分别表示 `torch.float16`、`torch.bfloat16`、`torch.float32`。带预分配输出的接口应按参数表准备张量，返回 `None` 时直接读取写入的缓冲区。
 
-## 2.2 moe算子介绍
+<a id="moe"></a>
 
-### 2.2.1 get\_aiter\_moe\_config
+## 2. MoE
 
-#### 功能描述
+混合专家模型（Mixture of Experts，MoE）先用门控网络选出每个 token 要访问的专家，再计算这些专家的输出，最后按路由权重加权求和。本章用 `M` 表示 token 数，`E` 表示专家数，`H` 表示隐藏维度，`I` 表示专家中间维度，`K` 表示每个 token 选择的专家数。
 
-本接口是 `aiter/moe.py` 中的 **MoE 后端配置选择器**。它根据输入的问题规模、量化类型、数据类型等，按照预设的优先级策略，自动从 **moe\_c / asm / triton / ck** 四个后端中挑选最优实现，并返回对应的调优配置。
+| 任务 | 建议入口 | 示例 |
+|---|---|---|
+| 从门控打分得到专家编号和权重 | `fused_topk`，或按需选用普通、分组、带偏置的路由接口 | 2.1 |
+| 自行实现专家计算，需要准备路由数据或对专家输出求和 | `moe_sorting`、`moe_sum` | 2.2 |
+| 框架需要显式选择配置、管理量化权重布局 | `get_aiter_moe_config` → 按需重排权重 → `aiter_moe` | 2.3 |
+| 加载时准备每层权重，前向时由 AITER 选择后端 | `fused_moe_prepare_weights` → `fused_moe` | 2.4 |
 
-- **算子功能：**
+完整的前向调用使用第 2.1 节的路由结果，接第 2.3 或 2.4 节中的任一入口即可。这两个入口都已经处理专家计算与聚合，无须在外面再做一次排序或求和。若选用 Triton 后端，运行环境需安装匹配的 `boltops`。
 
-1. **Gating 自动推断**：根据 `activation` 自动判断是否为 GLU-gated（`silu`/`gelu` = gated，`relu2` = non-gated），并计算实际的 `intermediate_size`（`n = N1 // 2` 或 `n = N1`）。
-2. **后端优先级调度**：不同的 `quant_type` × `dtype` 组合对应不同的后端优先级列表。例如：
-   - W4A16 + BF16 → 优先尝试 ASM，其次 Triton，最后 moe\_c
-   - W8A8 + channel-wise → 优先尝试 moe\_c，其次 Triton
-   - W8A8 + block-wise → 优先尝试 ASM，其次 Triton
-   - 当指定了spec\_sol\_type参数后，将只考虑其指定的后端，其他后端实现忽略
-3. **配置匹配**：依次调用各后端的调优配置查询函数（读 CSV / JSON / kernel map），返回第一个匹配成功的配置。
-4. **降级保护**：若所有后端均无可用配置，返回 `(False, AiterMoeConfig)`，由调用方决定是否使用默认配置或报错。
+### 2.1 专家路由
 
-#### 参数说明
+#### 2.1.1 `fused_topk` 与 `topk_softmax`
 
-| 参数              | 类型/默认值                             | 说明                                                                                     |
-| --------------- | ---------------------------------- | -------------------------------------------------------------------------------------- |
-| `M`             | `int`                              | token 数量，通常为输入序列展平后的 token 数。                                                          |
-| `E`             | `int`                              | 专家数量。                                                                                  |
-| `N1`            | `int`                              | GEMM1 输出维度。GLU/gated 场景为 `2 * intermediate_size`；非 gated 场景为 `intermediate_size`。      |
-| `N2`            | `int`                              | GEMM2 输出维度，通常为 `hidden_size`。                                                          |
-| `K`             | `int`                              | GEMM1 输入维度，通常为 `hidden_size`；GEMM2 的 K 通常为 `moe_intermediate_size / TP`。               |
-| `top_k`         | `int`                              | Router 为每个 token 选择的专家数量。                                                              |
-| `block_size`    | `int`                              | 量化 block size；`0` 或空值通常表示 channel-wise，非 0 时生成 `block_shape=[0, block_size]`。          |
-| `dtype`         | `torch.dtype`                      | 输入/计算 dtype，主要用于后端配置匹配，如 `torch.float16`、`torch.bfloat16`。                             |
-| `quant_type`    | `str`                              | 量化类型，支持 `w16a16`、`w4a16`、`int8_w8a8`、`fp8_w8a8`、`w4a8`、`int8_w8a16`。                   |
-| `activation`    | `str = "silu"`                     | 激活函数名称；会参与 gated 自动判断，支持 `silu`、`gelu`、`relu2`、`swigluoai`、`swiglustep`、`gelu_tanh` 等。 |
-| `gated`         | `Optional[bool] = None`            | 是否为 GLU/gated 结构；`None` 时根据 `activation` 自动推断。                                         |
-| `spec_sol_type` | `Optional[MoeSolutionType] = None` | 指定后端时只尝试该后端；未指定时按量化类型和 dtype 的优先级选择。                                                   |
-| `use_shuffle`   | `int = 0`                          | ASM 后端配置查询和 `need_shuffle` 判断使用的 shuffle 开关。                                           |
+**功能描述**
 
-返回值：
+`fused_topk` 根据门控打分选择专家，直接返回权重和编号。默认计算 softmax 后选出 K 个专家，设置 `is_softmax=False` 则使用 sigmoid。已有输出缓冲区且只需要 softmax 路由时，也可直接调用 `aiter.topk_softmax`。
 
-| 返回项       | 类型               | 说明                                    |
-| --------- | ---------------- | ------------------------------------- |
-| `status`  | `bool`           | `True` 表示找到可用后端配置；`False` 表示未匹配到可用配置。 |
-| `moe_cfg` | `AiterMoeConfig` | 后端选择结果和后端私有配置；调用方应先检查 `status`。       |
+**参数说明**
 
-接口返回的`AiterMoeConfig`结构如下：
+| 参数 | 类型与形状 | 说明 |
+|---|---|---|
+| `hidden_states` | FP16 或 BF16 `[M, H]` | `fused_topk` 使用其 token 数和设备信息。门控打分由调用方提供 |
+| `gating_output` | 浮点张量 `[M, E]` | 每行是一个 token 的原始门控 logits，示例使用 FP32 |
+| `topk` | `int` | 选择数 K。`topk_softmax` 由输出缓冲区的列数确定 K |
+| `renormalize`、`need_renorm` | `bool` | 分别是两个接口的归一化开关，开启后每行入选权重之和为 1 |
+| `topk_weights` | FP32 `[M, K]` | 每个入选专家的权重 |
+| `topk_ids` 或 `topk_indices` | int32 `[M, K]` | 同一行同一列的权重与专家编号配对使用 |
+| `token_expert_indices` | int32 `[M, K]` | `topk_softmax` 需要的辅助索引输出，与专家编号分开分配 |
+| 返回值 | 二元组或 `None` | `fused_topk` 返回 `(topk_weights, topk_ids)`，也可用同名关键字传入输出缓冲区。`topk_softmax` 写入前三个参数，返回 `None` |
 
-```Python
-class AiterMoeConfig:
-    """
-    Attributes:
-        quant_type: The quantization type this config was obtained for.
-        solution_type: Which backend to use (MoeSolutionType constant), or
-            None if no solution was found.
-        config: Backend-specific config dict (opaque to the caller).
-        need_shuffle: Whether the backend requires weight shuffling via
-            :func:`aiter_moe_shfl_weight` before calling :func:`aiter_moe`.
-    """
-    quant_type: Optional[str] = None
-    solution_type: Optional[str] = None
-    config: Optional[Dict[str, Any]] = None
-    need_shuffle: bool = False
+**调用示例**
+
+下面两种调用使用同一组分数。按专家编号重排后比较权重，避免依赖输出槽位的顺序。
+
+```python
+import torch
+import aiter
+from aiter.fused_moe import fused_topk
+
+M, E, K = 8, 256, 8
+x = torch.ones((M, 1024), device="cuda", dtype=torch.bfloat16)
+scores = torch.linspace(-2, 2, E, device="cuda", dtype=torch.float32).repeat(M, 1)
+weights, ids = fused_topk(x, scores, K, renormalize=True)
+
+w = torch.empty_like(weights)
+idx = torch.empty_like(ids)
+aux = torch.empty_like(ids)
+aiter.topk_softmax(w, idx, aux, scores, True)
+
+expected = torch.arange(E - K, E, device="cuda", dtype=torch.int32).expand(M, K)
+for values, experts in [(weights, ids), (w, idx)]:
+    ordered, order = experts.sort(dim=1)
+    assert torch.equal(ordered, expected)
+    ref = scores[:, -K:].softmax(dim=1)
+    torch.testing.assert_close(values.gather(1, order), ref, rtol=1e-4, atol=1e-6)
 ```
 
-| 字段              | 类型/默认值                            | 说明                                                     |
-| --------------- | --------------------------------- | ------------------------------------------------------ |
-| `quant_type`    | `Optional[str] = None`            | 该配置对应的量化类型。                                            |
-| `solution_type` | `Optional[str] = None`            | 被选中的后端，取值来自 `MoeSolutionType`；无可用方案时为 `None`。          |
-| `config`        | `Optional[Dict[str, Any]] = None` | 后端私有调优配置，例如 ASM 的 `SOL_ID1/SOL_ID2` 或 Triton block 配置。 |
-| `need_shuffle`  | `bool = False`                    | 调用 `aiter_moe` 前是否需要先调用 `aiter_moe_shfl_weight` 重排权重。  |
+#### 2.1.2 `grouped_topk` 与 `biased_grouped_topk`
 
-#### 调用示例
+**功能描述**
 
-```Python
-"""Test get_aiter_moe_config for channel-wise w8a8 (block_size=0)."""
-    status, moe_cfg = get_aiter_moe_config(
-        M=m,
-        E=e,
-        N1=2 * n,
-        N2=k,
-        K=k,
-        top_k=topk,
-        block_size=0,
-        dtype=dtype,
-        quant_type=quant_type,
-        spec_sol_type=None
-    )
-    
-    #获取config后需要判断配置是否有效
-    *if* not status:
-        aiter.logger.info(
-            f"[aiter_moe_w4a8] SKIP {*m*=}, {N1=}, {N2=}, {K=}, {*e*=}, {*topk*=}: "
-            f"no backend available"
-        )
-        *return* None
+将专家等分成若干组，先选组，再从保留的组中选择 K 个专家。
+
+- `aiter.grouped_topk` 用组内最高分选择组，支持 softmax 或 sigmoid 打分。
+- `aiter.biased_grouped_topk` 用 sigmoid 分数加上选择偏置，按组内最高两项的和选择组。偏置影响专家选择，写入权重仍取自加偏置前的分数。
+
+**参数说明**
+
+| 参数 | 类型与形状 | 说明 |
+|---|---|---|
+| `gating_output`、`correction_bias` | 连续浮点张量 `[M, E]`、`[E]` | 后者仅带偏置接口需要，与打分同 dtype、同设备 |
+| `topk_weights`、`topk_ids` | FP32、int32，均为 `[M, K]` | 调用方分配，末维连续，两个输出的行步长相等 |
+| `num_expert_group` | `int` | 专家组数，须能整除 E |
+| `topk_grp`、`topk_group` | `int` | 分别对应普通分组、带偏置分组的入选组数，候选专家应足够填满路由槽位 |
+| `is_softmax` | `bool`，默认 `True` | 普通分组接口的打分开关，设为 `False` 选用 sigmoid |
+| `num_fused_shared_experts` | `int` | 带偏置接口纳入的共享专家数，占用尾部输出槽位。示例为 0 |
+| `need_renorm`、`routed_scaling_factor` | `bool`、`float` | 控制入选路由权重归一化和倍率。示例开启归一化，倍率取默认值 1.0 |
+| 返回与写回 | 输出缓冲区 | 普通分组返回 `None`。带偏置接口可能返回 `None` 或张量列表，两种调用均从传入的两个输出缓冲区读取结果 |
+
+**调用示例**
+
+每行有 256 个专家，分成 8 组，保留 4 组。给第 0 个专家加上偏置后，它会进入候选，最终权重仍可用原始 sigmoid 分数验证。
+
+```python
+import torch
+import aiter
+
+M, E, K = 8, 256, 8
+scores = torch.linspace(-2, 2, E, device="cuda", dtype=torch.float32).repeat(M, 1)
+w = torch.empty((M, K), device="cuda", dtype=torch.float32)
+ids = torch.empty((M, K), device="cuda", dtype=torch.int32)
+aiter.grouped_topk(scores, w, ids, 8, 4, True, True)
+assert (ids >= E - K).all().item()
+torch.testing.assert_close(w.sum(1), torch.ones_like(w[:, 0]))
+
+bias = scores.new_zeros(E)
+bias[0] = 2.0
+aiter.biased_grouped_topk(scores, bias, w, ids, 8, 4, 0, True)
+assert (ids == 0).any(dim=1).all().item()
+chosen = scores.sigmoid().gather(1, ids.long())
+torch.testing.assert_close(w, chosen / chosen.sum(1, keepdim=True), rtol=1e-4, atol=1e-6)
 ```
 
-### 2.2.2 aiter\_moe\_shfl\_weight
+### 2.2 路由重排与专家输出归并
 
-#### 功能描述
+#### 2.2.1 `moe_sorting` 与 `moe_sum`
 
-根据 `get_aiter_moe_config` 返回的 `AiterMoeConfig`的need\_shuffle及config，对专家权重进行shuffle重排，以提高moe算子性能。
+**功能描述**
 
-- **算子功能：**
+`moe_sorting` 把同一专家的路由记录排在一起，并将各专家占用的记录数向上补齐到块大小的整数倍。专家计算完成后，若输出已恢复到 `[M, K, H]` 顺序，`aiter.moe_sum` 可沿 K 维求和。路由权重应在求和前乘好。
 
-1. 根据后端类型与量化类型，对权重进行shuffle/marlin；
+**参数说明**
 
-#### 参数说明
+| 参数 | 类型与形状 | 说明 |
+|---|---|---|
+| `topk_ids`、`topk_weights` | 连续 int32、FP32，均为 `[M, K]` | 先传编号，再传权重，顺序与 `fused_topk` 的返回顺序相反 |
+| `num_experts`、`model_dim`、`moebuf_dtype` | `int`、`int`、`torch.dtype` | 专家数 E、隐藏维度 H 和工作区元素类型 |
+| `block_size` | `int`，默认 `32` | 每个专家单独补齐的路由块大小 |
+| `expert_mask` | 可选 int32 `[E]` | 值为 1 表示专家在本卡，0 表示跳过。默认处理全部专家 |
+| `moe_sorting` 返回值 | 六元组 | 按下表顺序返回，所有张量与输入位于同一设备 |
+| `moe_sum(input, output)` | `[M, K, H]`、`[M, H]` | 两者使用相同浮点类型、同设备和连续布局。结果写入 `output`，返回 `None` |
 
-| 参数           | 类型/默认值                                      | 说明                                                                      |
-| ------------ | ------------------------------------------- | ----------------------------------------------------------------------- |
-| `w1`         | `Optional[torch.Tensor]`                    | GEMM1 权重，通常形如 `[E, N1, K]` 或对应量化/pack 后布局；为 `None` 时跳过。                 |
-| `w2`         | `Optional[torch.Tensor]`                    | GEMM2 权重，通常形如 `[E, N2, intermediate_size]` 或对应量化/pack 后布局；为 `None` 时跳过。 |
-| `moe_config` | `AiterMoeConfig`                            | `get_aiter_moe_config` 返回的配置，用于决定 MOE\_C/ASM/CK/TRITON 的权重重排方式。         |
-| 返回值          | `Tuple[Optional[Tensor], Optional[Tensor]]` | 返回 `(shuffled_w1, shuffled_w2)`；Triton 后端通常原样返回。                        |
+令 `B=block_size`，`L=M*K+E*B-K` 为分配容量。只有前 `num_valid_ids[0]` 项属于本批次的补齐区域。
 
-#### 调用示例
+| 返回项 | 类型与形状 | 含义 |
+|---|---|---|
+| `sorted_ids` | int32 `[L]` | 有效路由的低 24 位是 token 编号，高 8 位是该 token 的路由槽位。填充位置可通过低 24 位等于 M 识别 |
+| `sorted_weights` | FP32 `[L]` | 与排序后有效路由对应的权重 |
+| `sorted_expert_ids` | int32 `[ceil(L/B)]` | 每个路由块对应的专家编号 |
+| `num_valid_ids` | int32 `[1]` | 包含填充的路由记录总数 |
+| `tokens_positions_per_expert` | int32 `[2*E]` | 前 E 项是各专家的实际记录数，后 E 项是各专家在补齐后序列中的起始偏移 |
+| `moe_buf` | `moebuf_dtype [M, H]` | 已清零的工作区 |
 
-```Python
-if moe_cfg.need_shuffle:
-    w1_input, w2_input = aiter_moe_shfl_weight(
-        data["w1_qweight"], data["w2_qweight"], moe_cfg
-    )
+**调用示例**
+
+下面先检查路由计数，再用每位专家都输出全 1 向量的情形说明如何加权归并。归一化权重之和为 1，因此每个 token 的聚合结果也是全 1。
+
+```python
+import torch
+import aiter
+from aiter.fused_moe import fused_topk, moe_sorting
+
+M, E, K, H = 8, 256, 8, 1024
+x = torch.ones((M, H), dtype=torch.bfloat16, device="cuda")
+scores = torch.randn((M, E), dtype=torch.float32, device="cuda")
+weights, ids = fused_topk(x, scores, K, True)
+sorted_ids, sorted_w, block_ids, padded, meta, buf = moe_sorting(
+    ids, weights, E, H, x.dtype, block_size=32
+)
+assert meta[:E].sum().item() == M * K
+assert padded.item() == (((meta[:E] + 31) // 32) * 32).sum().item()
+assert buf.shape == (M, H)
+
+expert_out = torch.ones((M, K, H), device="cuda", dtype=torch.float32)
+output = torch.empty((M, H), device="cuda", dtype=torch.float32)
+aiter.moe_sum(expert_out * weights.unsqueeze(-1), output)
+torch.testing.assert_close(output, torch.ones_like(output))
 ```
 
-即：应判断`get_aiter_moe_config` 返回的 need\_shuffle，如果需要对权重重排，才需要调用此接口。
+### 2.3 显式配置专家前向
 
-### 2.2.3 aiter\_moe
+#### 2.3.1 `get_aiter_moe_config`
 
-#### 功能描述
+**功能描述**
 
-根据 `get_aiter_moe_config` 返回的 `AiterMoeConfig`，自动选择并调用对应的后端（moe\_c / asm / triton / ck）执行 MoE 计算。
+`aiter.moe` 模块将配置查询、权重重排和前向计算分开。先用实际模型维度、计算类型和量化方式查询配置，再根据返回的 `AiterMoeConfig` 准备权重。门控结构的第一组权重包含 gate 和 up 两个投影，逻辑输出宽度为 `2*I`。
 
-- **算子功能：**
+**参数说明**
 
-1. **后端路由**：根据 `moe_config.solution_type` 分发到四个后端之一：
-   - `MoeSolutionType.MOE_C` → `moe_c_fused_experts`
-   - `MoeSolutionType.ASM` → `fused_experts_asm_impl`
-   - `MoeSolutionType.TRITON` → `fused_experts_impl`
-   - `MoeSolutionType.CK` → `run_fused_experts_ck_impl`
-2. **量化类型转换**：将 `moe_config.quant_type` 转换为各后端需要的布尔标志（`use_int4_w4a16`、`use_int8_w8a8`、`use_fp8_w8a8` 等）。
-3. **参数透传**：将输入张量、量化参数、EP 参数、activation 等统一透传给选定的后端实现。
-4. **特殊处理**：
-   - Triton 路径下，若 `block_shape is None` 且为 W8A8/W8A16/FP8，自动设置 `per_channel_quant=True`。
-   - ASM/CK 路径下，从 `moe_config.config` 中提取 `solution_id` 传给底层 kernel。
+| 参数 | 类型与默认值 | 说明 |
+|---|---|---|
+| `M`、`E`、`top_k` | `int` | token 数、专家数、每个 token 的路由数。在本章非专家并行示例中，`top_k=K` |
+| `N1`、`N2`、`K` | `int` | 第一次投影输出宽度、第二次投影输出宽度、第一次投影输入宽度。**此接口的形参 `K` 表示输入宽度 H**，门控示例传 `N1=2*I, N2=H, K=H` |
+| `dtype` | `torch.dtype` | 查询时使用实际计算类型，如 `torch.bfloat16` |
+| `quant_type` | `MoeQuantType` 中的字符串常量 | 非量化用 `W16A16`。INT8 逐通道示例用 `W8A8`。其他模式如 `W4A16`、`W4A8`、`INT8_W8A16`、`FP8_W8A8` 需匹配设备和后端 |
+| `block_size` | `int` | 示例传 0 表示逐通道。分组量化按模型的实际分组宽度填写 |
+| `activation`、`gated` | `"silu"`、`None` | 默认根据激活函数推断门控。非门控结构如 `"relu2"` 使用 `N1=I` |
+| `spec_sol_type`、`use_shuffle` | `None`、`0` | 默认自动选择。指定 `MoeSolutionType` 后只查该后端。`use_shuffle` 用于 ASM 权重布局匹配 |
+| 返回值 | `(status, moe_cfg)` | 先检查 `status`。为 `False` 时没有匹配配置。成功时读取 `solution_type`、`quant_type`、`dtype` 和两个重排标志，`config` 保留给后端使用 |
 
-#### 参数说明
+#### 2.3.2 `aiter_moe_shfl_weight` 与 `aiter_moe`
 
-| 参数                           | 类型/默认值                         | 说明                                                                         |
-| ---------------------------- | ------------------------------ | -------------------------------------------------------------------------- |
-| `hidden_states`              | `torch.Tensor`                 | 输入 token 激活，通常为 `[M, hidden_size]`，必须与 `w1` 的 K 维匹配。                       |
-| `w1`                         | `torch.Tensor`                 | GEMM1 专家权重，通常为 `[E, N1, K]`；gated 场景 `N1=2*intermediate_size`。             |
-| `w2`                         | `torch.Tensor`                 | GEMM2 专家权重，通常为 `[E, hidden_size, intermediate_size]` 或后端要求的量化布局。           |
-| `topk_weights`               | `torch.Tensor`                 | Router 权重，形状 `[M, top_k]`，与 `topk_ids` 形状一致。                               |
-| `topk_ids`                   | `torch.Tensor`                 | Router 选择的专家 id，形状 `[M, top_k]`。                                           |
-| `moe_config`                 | `AiterMoeConfig`               | `get_aiter_moe_config` 的返回配置；`solution_type/quant_type` 为空会抛 `ValueError`。 |
-| `inplace`                    | `Optional[bool] = False`       | 是否复用 `hidden_states` 作为输出。                                                 |
-| `activation`                 | `str = "silu"`                 | GEMM1 后的激活函数，也影响 gated/非 gated 处理。                                         |
-| `w1_scale`, `w2_scale`       | `Optional[Tensor] = None`      | 权重量化 scale，按量化模式可为 per-channel、per-block 或 tensor-wise。                    |
-| `w1_zp`, `w2_zp`             | `Optional[Tensor] = None`      | 权重量化 zero point；对部分 W4/W8 路径有效。                                            |
-| `a1_scale`, `a2_scale`       | `Optional[Tensor] = None`      | 激活量化 scale，分别对应 GEMM1 输入和 GEMM2 输入。                                        |
-| `block_shape`                | `Optional[list] = None`        | block-wise 量化分组信息；`None` 表示 channel-wise。                                  |
-| `global_num_experts`         | `int = -1`                     | 全局专家数量；`-1` 时一般使用本地权重中的专家数。                                                |
-| `expert_map`                 | `Optional[Tensor] = None`      | Expert Parallel 场景的全局 expert 到本地 expert 映射。                                |
-| `routed_scaling_factor`      | `Optional[float] = 1.0`        | Router 权重聚合时的缩放因子。                                                         |
-| `use_weight_shuffle`         | `bool = False`                 | 指示传入权重是否已经按后端要求 shuffle，主要影响 ASM/CK 路径。                                    |
-| `output_dtype`               | `Optional[torch.dtype] = None` | 输出 dtype；为空时使用 `hidden_states.dtype`。                                      |
-| `gemm1_alpha`, `gemm1_limit` | `Optional[float] = None`       | 部分激活函数或 fused 路径的 GEMM1 后处理参数。                                             |
-| 返回值                          | `torch.Tensor`                 | MoE 输出，通常形状为 `[M, hidden_size]`。                                           |
+**功能描述**
 
-#### 调用示例
+若 `moe_cfg.need_shuffle` 为真，用 `aiter_moe_shfl_weight(w1, w2, moe_cfg, block_shape=None)` 从原始权重生成与该配置配套的权重对。若 `moe_cfg.need_shuffle_scale` 为真，还需用 `aiter_moe_shfl_scale(w1_scale, w2_scale, moe_cfg)` 处理两组缩放系数。保留原始权重，配置变化时重新确认布局。
 
-```Python
-return aiter_moe(mortal_input, w1, w2, topk_weights, topk_ids, moe_config, inplace, activation, w1_scale, w2_scale, w1_zp, w2_zp, 
-                     a1_scale, a2_scale, block_shape, global_num_experts, expert_map, routed_scaling_factor, output_dtype=hidden_states.dtype)
+**参数说明**
+
+| `aiter_moe` 参数 | 类型与形状 | 说明 |
+|---|---|---|
+| `hidden_states` | 浮点张量 `[M, H]` | 示例输入为 BF16 |
+| `w1`、`w2` | 门控结构逻辑形状 `[E, 2*I, H]`、`[E, H, I]` | 第一组权重生成 gate 和 up，第二组投影回 H。若需要重排，传准备后的张量 |
+| `topk_weights`、`topk_ids` | FP32、int32，均为 `[M, K]` | 与第 2.1 节返回顺序相同 |
+| `moe_config` | `AiterMoeConfig` | 与当前形状、计算类型和权重布局匹配的查询结果 |
+| `inplace`、`activation` | `False`、`"silu"` | 默认保留输入。选择的激活函数应与配置一致 |
+| `w1_scale`、`w2_scale` | 可选浮点张量 | 逐通道 INT8 示例为 FP32 `[E, 2*I, 1]`、`[E, H, 1]` |
+| `w1_zp`、`w2_zp`、`a1_scale`、`a2_scale` | 可选张量 | 分别是两组权重零点和两次投影的激活缩放系数，根据量化格式提供 |
+| `block_shape` | 可选列表 | 逐通道用 `None`。分组或分块量化的块形状需与权重及 scale 一致 |
+| `global_num_experts`、`expert_map` | `int`、可选 int32 张量 | 专家并行时给出全局专家数和全局编号到本地编号的映射，非本卡专家标为 -1 |
+| `routed_scaling_factor` | `float`，默认 `1.0` | 路由结果的缩放倍率。若路由阶段已乘同一倍率，避免重复缩放 |
+| `use_weight_shuffle` | `bool`，默认 `False` | 告知 ASM 等后端是否传入了对应的重排布局 |
+| `output_dtype` | 可选 `torch.dtype` | 示例使用与激活相同的 dtype。`moe_c` 要求输出类型与计算类型一致 |
+| `gemm1_alpha`、`gemm1_limit` | 可选 `float` | 特定激活函数的第一阶段后处理参数 |
+| 返回值 | 张量 `[M, H]` | 已聚合的专家输出 |
+
+**调用示例**
+
+下面使用逐通道 INT8 专家权重和 BF16 输入。为便于检查，输入及量化权重都设为 1，两组权重的 scale 分别取 `1/H`、`1/I`。每个专家的两路投影都得到 1，归一化聚合后的期望值约为 `SiLU(1)`。
+
+```python
+import torch
+from aiter.fused_moe import fused_topk
+from aiter.moe import MoeQuantType, get_aiter_moe_config, aiter_moe_shfl_weight, aiter_moe
+
+M, E, H, I, K = 8, 64, 1024, 128, 8
+dtype = torch.bfloat16
+ok, cfg = get_aiter_moe_config(
+    M=M, E=E, N1=2*I, N2=H, K=H, top_k=K,
+    block_size=0, dtype=dtype, quant_type=MoeQuantType.W8A8,
+)
+if not ok:
+    raise RuntimeError("当前环境未找到匹配的逐通道 INT8 MoE 配置")
+
+x = torch.ones((M, H), device="cuda", dtype=dtype)
+scores = torch.randn((M, E), device="cuda", dtype=torch.float32)
+weights, ids = fused_topk(x, scores, K, True)
+w1 = torch.ones((E, 2*I, H), device="cuda", dtype=torch.int8)
+w2 = torch.ones((E, H, I), device="cuda", dtype=torch.int8)
+s1 = torch.full((E, 2*I, 1), 1/H, device="cuda", dtype=torch.float32)
+s2 = torch.full((E, H, 1), 1/I, device="cuda", dtype=torch.float32)
+p1, p2 = aiter_moe_shfl_weight(w1, w2, cfg) if cfg.need_shuffle else (w1, w2)
+y = aiter_moe(
+    x, p1, p2, weights, ids, cfg, w1_scale=s1, w2_scale=s2,
+    global_num_experts=E, use_weight_shuffle=cfg.need_shuffle, output_dtype=dtype,
+)
+assert y.shape == x.shape and y.dtype == dtype
+torch.testing.assert_close(y.float(), torch.nn.functional.silu(x.float()), rtol=0.02, atol=0.01)
 ```
 
-#### **注意事项**
+#### 2.3.3 后端调用关系
 
-\*\*必须先调用 **`get_aiter_moe_config`**，\*\*如果 `moe_config.solution_type` 或 `quant_type` 为 `None`，函数会直接抛 `ValueError`。
+`aiter_moe` 根据 `moe_cfg.solution_type` 调用对应实现。后端接收同一组输入激活、专家权重、路由权重和编号，依次完成专家分配、第一阶段投影、激活、第二阶段投影和结果聚合。各实现对布局及附加参数的要求不同，可通过配置对象确认实际使用的路径。
 
-### 2.2.4 应用示例
+| 后端 | 实现入口 | 由上层接口处理的差异 |
+|---|---|---|
+| `moe_c` | `aiter.fused_moe_c.moe_c_fused_experts` | 量化标志、计算类型、权重打包及补齐信息 |
+| ASM | `aiter.fused_moe_asm_wna16.fused_experts_asm_impl` | 两阶段方案编号、重排标志、逐通道或分块参数 |
+| Triton | `boltops.fused_moe.triton.fused_moe.fused_experts_impl` | 量化模式、块形状与逐通道标志 |
+| CK | `aiter.fused_moe_ck.run_fused_experts_ck_impl` | 显式查询 CK 且配置匹配时使用相应方案编号 |
 
-以下为完整调用测试文件，请参考：
+### 2.4 自动选择布局的专家前向
 
-#### w8a8 channelwise
+#### 2.4.1 `fused_moe_prepare_weights`
 
-op\_tests/ci\_tests/test\_aiter\_moe\_with\_config\_w8a8\_channelwise.py
+**功能描述**
 
-可以参考使用aiter源码的op\_tests/ci\_tests/路径test\_aiter\_moe\_with\_config\*文件，修改测试case的输入来验证MOE算子性能，如下执行方式：
+框架加载模型时，每层调用一次 `fused_moe_prepare_weights`。它从原始权重生成适合该层的布局，并将处理后的缩放系数保存在只读对象 `prepared` 中。只想查询布局时，可从同一模块导入 `describe_fused_moe_layout`，用相同参数查看 `layout`、`reason` 和 `feasible_layouts`。
 
-```Bash
-# 方法1
-cd aiter
-PYTHONPATH=. python op_tests/ci_tests/test_aiter_moe_with_config_w8a8_channelwise.py
+**参数说明**
 
-# 方法2
-python -m op_tests.ci_tests.test_aiter_moe_with_config_w8a8_channelwise
-```
+| 参数 | 类型与默认值 | 说明 |
+|---|---|---|
+| `w1`、`w2` | 原始专家权重 | 非量化门控示例为 BF16 `[E, 2*I, H]`、`[E, H, I]` |
+| `quant_type`、`activation` | 量化类型、激活函数 | 示例用 `QuantType.No` 与 `ActivationType.Silu`。与随后调用的 `fused_moe` 保持一致 |
+| `w1_scale`、`w2_scale` | 可选张量 | 有量化时按模型提供。若每位专家只有一个权重 scale，准备阶段可按需将它展开到输出通道 |
+| `dtype`、`topk` | `torch.bfloat16`、`8` | 实际计算类型和路由编号的列数。若已拼入共享专家，按拼接后的列数计算 |
+| `expert_mask` | 可选 int32 `[E]` | 专家并行使用全局 0/1 掩码，本地权重只存掩码为 1 的专家 |
+| `backend`、`max_num_tokens` | `"auto"`、`None` | 默认自动决定布局，可给出预期 token 数上限 |
+| `block_size_M`、`splitk` | `None`、`0` | 可选的分块设置，前向时保持一致 |
+| `quant_type_a`、`quant_dtype_a` | 默认 `None` | 分别指定激活量化方式与量化数据类型 |
+| 返回值 | `(w1p, w2p, prepared)` | 前两项是运行时权重，`prepared.layout` 为 `raw`、`asm_shuffle` 或 `marlin`。原始布局可直接复用输入权重 |
 
-## **2.3  aiter\_moe内部调用算子**
+#### 2.4.2 `fused_moe`
 
-### moe\_c\_fused\_experts
+**功能描述**
 
-#### 功能描述
+前向时将返回的两组权重和 `prepared` 一起传入，复用准备阶段的布局与 scale。可直接使用原始布局的场景，也可以将原始 `w1`、`w2` 及相应 scale 直接传给 `fused_moe` 并省略 `prepared`。运行时不会临时重排权重。更新模型权重或变更量化和路由配置后，请用对应的原始权重重新准备。
 
-- **算子功能：**
+**参数说明**
 
-aiter 中 **moe\_c 后端**的 Fused MoE（混合专家模型）核心执行函数。负责将输入 token 根据其 top-k 路由结果，分发到对应专家进行两阶段矩阵乘法（Gate → Activation → Down），最后聚合输出。
+| 参数 | 类型与形状 | 说明 |
+|---|---|---|
+| `hidden_states`、`w1`、`w2` | 激活 `[M, H]`、两组专家权重 | 激活使用 FP16 或 BF16。准备过的权重与 `prepared` 成套使用 |
+| `topk_weight`、`topk_ids` | FP32、int32，均为 `[M, K]` | 权重形参使用单数 `topk_weight` |
+| `prepared` | 仅限关键字，默认 `None` | 如果传入，缩放系数由它提供，不能再传 `w1_scale`、`w2_scale` |
+| `expert_mask`、`activation`、`quant_type`、`dtype` | 与准备阶段一致 | `expert_mask` 为 0/1 掩码，与第 2.3 节的 `expert_map` 用途不同。省略 `dtype` 时沿用激活类型 |
+| `a1_scale`、`a2_scale`、`w1_zp`、`w2_zp` | 可选张量 | 两阶段激活缩放系数与权重零点，权重零点成对传入 |
+| `output` | 可选连续张量 `[M, H]` | 与输入同设备，dtype 与输出类型一致 |
+| 返回值 | 张量 `[M, H]` | 如提供 `output`，写入并返回该张量 |
 
-- **计算流程**：
+**调用示例**
 
-```
-moe_c_fused_experts
-    ├── inplace_fused_experts         # if inplace=True
-    │       └── fused_experts_impl
-    └── outplace_fused_experts        # if inplace=False
-            ├── fused_experts_impl_marlin   # W4A16 / W8A8通道级 / W4A8通道级 / FP8通道级
-            └── fused_experts_impl          # 其他（块量化、W8A16等）
-```
+下面以 BF16 门控模型为例。权重只准备一次，实际部署时可对不同批次复用准备结果。
 
-#### 参数说明
-
-| 参数                                                                                                          | 类型/默认值                         | 说明                                                           |
-| ----------------------------------------------------------------------------------------------------------- | ------------------------------ | ------------------------------------------------------------ |
-| `hidden_states`, `w1`, `w2`                                                                                 | `torch.Tensor`                 | 输入激活和两阶段专家权重。`hidden_states` 通常为 `[M, K]`，`w1/w2` 按后端量化布局存放。 |
-| `topk_weights`, `topk_ids`                                                                                  | `torch.Tensor`                 | Router 输出的专家权重和索引，二者形状一致，通常为 `[M, top_k]`。                   |
-| `MODE1`, `MODE2`                                                                                            | `int = 1`                      | moe\_c 内部 GEMM1/GEMM2 kernel 模式。                             |
-| `BM`, `BN`, `BK`, `kloops`, `nloops`                                                                        | `int = 1`                      | GEMM1 调优参数，对应 M/N/K 分块和循环展开。                                 |
-| `BN2`, `BK2`, `kloops2`, `nloops2`                                                                          | `int = 1`                      | GEMM2 调优参数。                                                  |
-| `inplace`                                                                                                   | `bool = False`                 | 是否走 `inplace_fused_experts` 并将结果写回输入。                        |
-| `activation`                                                                                                | `Optional[str]`                | 激活函数，为空时默认为 `silu`。                                          |
-| `is_gated`                                                                                                  | `Optional[bool]`               | 是否 gated。                                                    |
-| `use_fp8_w8a8`, `use_int8_w8a8`, `use_int8_w4a8`, `use_int8_w8a16`, `use_int4_w4a16`, `use_int4_w4a16_base` | `bool = False`                 | 量化开关                                                         |
-| `global_num_experts`, `expert_map`                                                                          | `int`, `Optional[Tensor]`      | 全局专家数量和 EP 映射。                                               |
-| `w1_scale`, `w2_scale`, `w1_zp`, `w2_zp`                                                                    | `Optional[Tensor]`             | 权重量化 scale 和 zero point。                                     |
-| `a1_scale`, `a2_scale`                                                                                      | `Optional[Tensor]`             | 激活量化 scale。                                                  |
-| `block_shape`                                                                                               | `Optional[List[int]]`          | block-wise 量化分组信息。                                           |
-| `routed_scaling_factor`                                                                                     | `Optional[float] = 1.0`        | 聚合输出时应用的 routing 缩放。                                         |
-| `gemm1_alpha`, `gemm1_limit`                                                                                | `Optional[float] = None`       | GEMM1 后激活/裁剪相关参数。                                            |
-| `compute_dtype`                                                                                             | `Optional[torch.dtype] = None` | 内部计算 dtype，未指定时由后端路径推断。                                      |
-| 返回值                                                                                                         | `torch.Tensor`                 | MoE 输出；`inplace=True` 时返回写回后的 `hidden_states`。               |
-
-#### 调用示例
-
-```Python
-if moe_config.solution_type == MoeSolutionType.MOE_C:
-        from .fused_moe_c import moe_c_fused_experts
-
-        return moe_c_fused_experts(
-            hidden_states,
-            w1,
-            w2,
-            topk_weights,
-            topk_ids,
-            use_int4_w4a16=use_int4_w4a16,
-            use_int8_w8a8=use_int8_w8a8,
-            use_int8_w4a8=use_int8_w4a8,
-            activation=activation,
-            global_num_experts=global_num_experts,
-            expert_map=expert_map,
-            w1_scale=w1_scale,
-            w2_scale=w2_scale,
-            w1_zp=w1_zp,
-            w2_zp=w2_zp,
-            a1_scale=a1_scale,
-            a2_scale=a2_scale,
-            block_shape=block_shape,
-        )
-
-```
-
-#### 注意事项
-
-在 **moe\_c 后端** 的测试/推理路径中调用`moe_layout_shuffle_gemm1`和`moe_layout_shuffle_gemm2`等shuffle函数，如果不做此 shuffle 直接传入 `moe_c_fused_experts`，底层 Marlin/CUDA kernel 会按错误的内存偏移读取权重，导致**结果错误**。
-
-### fused\_experts\_asm\_impl
-
-#### 功能描述
-
-- **算子功能：**
-
-aiter 中 **ASM（汇编）后端**的 Fused MoE 核心执行函数。通过调用 HCU 底层 ASM 优化 kernel（`asm_fmoe_stage1`、`asm_fmoe_stage2`、`asm_fmoe_a8` 等）来完成混合专家模型的高性能前向计算。
-
-- **计算流程**：
-
-```
-fused_experts_asm_impl
-    ├── moe_sorting_ck()           *# aiter.moe_sorting_fwd，token 排序对齐*
-    ├── 量化输入 (如果需要)            *# per_token_quant_hip / per_token_group_quant_int8 / per_block_quant_wrapper*
-    ├── asm_fmoe_stage1 / asm_fmoe_a8  *# Stage1 GEMM: hidden_states × w1*
-    ├── triton_silu_and_mul            *# 激活函数*
-    ├── 量化中间结果 (如果需要)         *# per_token_quant_hip / per_token_group_quant_int8*
-    ├── asm_fmoe_stage2 / asm_fmoe_a8  *# Stage2 GEMM: intermediate × w2*
-    └── triton_moe_sum                 *# 按 topk_weights 聚合*
-```
-
-#### 参数说明
-
-| 参数                                                                                                          | 类型/默认值                    | 说明                                                        |
-| ----------------------------------------------------------------------------------------------------------- | ------------------------- | --------------------------------------------------------- |
-| `hidden_states`, `w1`, `w2`                                                                                 | `torch.Tensor`            | ASM 后端输入激活和专家权重。                                          |
-| `topk_weights`, `topk_ids`                                                                                  | `torch.Tensor`            | Router 权重和 expert id，形状必须一致。                              |
-| `dtype`                                                                                                     | `torch.dtype`             | 输出 dtype；源码会据此设置 ASM 输出类型。                                |
-| `inplace`                                                                                                   | `bool = False`            | ASM 路径当前会创建输出张量，接口保留 inplace 语义。                          |
-| `activation`                                                                                                | `Optional[str]`           | 激活函数，为空时默认为 `silu`。                                       |
-| `is_gated`                                                                                                  | `Optional[bool]`          | 是否 gated。                                                 |
-| `use_fp8_w8a8`, `use_int8_w8a8`, `use_int8_w4a8`, `use_int8_w8a16`, `use_int4_w4a16`, `use_int4_w4a16_base` | `bool = False`            | 量化开关                                                      |
-| `per_channel_quant`                                                                                         | `bool = False`            | `block_shape is None` 时常用于 W8A8/FP8 channel-wise 路径。      |
-| `global_num_experts`, `expert_map`                                                                          | `int`, `Optional[Tensor]` | 全局专家数和 EP 映射。                                             |
-| `w1_scale`, `w2_scale`, `w1_zp`, `w2_zp`                                                                    | `Optional[Tensor]`        | 权重量化 scale 和 zero point。                                  |
-| `a1_scale`, `a2_scale`                                                                                      | `Optional[Tensor]`        | 激活量化 scale。                                               |
-| `block_shape`                                                                                               | `Optional[list[int]]`     | block-wise 量化分组；W4A8 ASM 当前要求类似 `[0, 64]` 的配置。            |
-| `use_persist`, `persist_cu`                                                                                 | `bool`, `Optional[int]`   | persistent kernel 相关开关和 CU 数。                             |
-| `use_shuffle`                                                                                               | `Optional[int] = 0`       | 是否使用 ASM shuffle 权重路径。                                    |
-| `solution_id`                                                                                               | `Optional[str] = None`    | ASM 调优方案 id，通常来自 `moe_config.config` 的 `SOL_ID1+SOL_ID2`。 |
-| `routed_scaling_factor`                                                                                     | `Optional[float] = 1.0`   | routing 聚合缩放因子。                                           |
-| `gemm1_alpha`, `gemm1_limit`                                                                                | `Optional[float] = None`  | GEMM1 后激活/裁剪参数。                                           |
-| 返回值                                                                                                         | `torch.Tensor`            | ASM MoE 输出，形状通常为 `[M, hidden_size]`。                      |
-
-#### 调用示例
-
-```Python
-if moe_config.solution_type == MoeSolutionType.ASM:
-        from .fused_moe_asm_wna16 import fused_experts_asm_impl
-
-        cfg = moe_config.config
-        solution_id = f"{cfg['SOL_ID1']}+{cfg['SOL_ID2']}"
-        return fused_experts_asm_impl(
-            hidden_states,
-            w1,
-            w2,
-            topk_weights,
-            topk_ids,
-            dtype=hidden_states.dtype,
-            use_int4_w4a16=use_int4_w4a16,
-            use_int8_w8a8=use_int8_w8a8,
-            activation=activation,
-            global_num_experts=global_num_experts,
-            expert_map=expert_map,
-            w1_scale=w1_scale,
-            w2_scale=w2_scale,
-            w1_zp=w1_zp,
-            w2_zp=w2_zp,
-            a1_scale=a1_scale,
-            a2_scale=a2_scale,
-            block_shape=block_shape,
-            solution_id=solution_id,
-        )
-```
-
-### fused\_experts\_impl
-
-#### 功能描述
-
-实现了 MoE 层的端到端融合前向传播，与moe\_c\_fused\_experts和fused\_experts\_asm\_impl类似，但会调用triton后端。
-
-#### 参数说明
-
-| 参数                                                                                                          | 类型/默认值                         | 说明                                                                        |
-| ----------------------------------------------------------------------------------------------------------- | ------------------------------ | ------------------------------------------------------------------------- |
-| `hidden_states`, `w1`, `w2`                                                                                 | `torch.Tensor`                 | Triton 后端输入激活和两阶段专家权重。                                                    |
-| `topk_weights`, `topk_ids`                                                                                  | `torch.Tensor`                 | Router 输出，形状必须一致。                                                         |
-| `output_dtype`                                                                                              | `Optional[torch.dtype] = None` | 输出 dtype；为空时使用 `hidden_states.dtype`。                                     |
-| `inplace`                                                                                                   | `bool = False`                 | 是否复用输入输出；`no_combine=True` 时不支持 inplace。                                  |
-| `activation`                                                                                                | `Optional[str]`                | 激活函数，为空时默认为 `silu`。                                                       |
-| `is_gated`                                                                                                  | `Optional[bool]`               | 是否 gated。                                                                 |
-| `b1`, `b2`                                                                                                  | `Optional[Tensor] = None`      | GEMM1/GEMM2 bias。                                                         |
-| `apply_router_weight_on_input`                                                                              | `bool = False`                 | 是否在 GEMM 前把 router 权重作用到输入上。                                              |
-| `use_fp8_w8a8`, `use_int8_w8a8`, `use_int8_w4a8`, `use_int8_w8a16`, `use_int4_w4a16`, `use_int4_w4a16_base` | `bool = False`                 | 量化开关                                                                      |
-| `per_channel_quant`                                                                                         | `bool = False`                 | channel-wise 量化开关；`aiter_moe` 会为部分 W8/FP8 channel-wise 路径自动置位。            |
-| `global_num_experts`, `expert_map`                                                                          | `int`, `Optional[Tensor]`      | 全局专家数和 EP 映射。                                                             |
-| `w1_scale`, `w2_scale`, `w1_zp`, `w2_zp`                                                                    | `Optional[Tensor]`             | 权重量化 scale 和 zero point。                                                  |
-| `a1_scale`, `a2_scale`                                                                                      | `Optional[Tensor]`             | 激活量化 scale。                                                               |
-| `block_shape`                                                                                               | `Optional[List[int]] = None`   | block-wise 量化分组。                                                          |
-| `no_combine`                                                                                                | `bool = False`                 | 为 `True` 时输出保留 `[M, top_k, hidden_size]`，不做 top-k 聚合。                     |
-| `routed_scaling_factor`                                                                                     | `Optional[float] = 1.0`        | top-k 聚合缩放因子。                                                             |
-| `gemm1_alpha`, `gemm1_limit`                                                                                | `Optional[float] = None`       | GEMM1 后激活/裁剪参数。                                                           |
-| 返回值                                                                                                         | `torch.Tensor`                 | `no_combine=False` 时通常为 `[M, hidden_size]`；否则为 `[M, top_k, hidden_size]`。 |
-
-#### 调用示例
-
-```Python
-return fused_experts_impl(
-        hidden_states=hidden_states,
-        w1=w1,
-        w2=w2,
-        topk_weights=topk_weights,
-        topk_ids=topk_ids,
-        output_dtype=output_dtype,
-        inplace=False,
-        activation=activation,
-        is_gated=is_gated,
-        b1=b1,
-        b2=b2,
-        apply_router_weight_on_input=apply_router_weight_on_input,
-        use_fp8_w8a8=use_fp8_w8a8,
-        use_int8_w8a8=use_int8_w8a8,
-        use_int8_w8a16=use_int8_w8a16,
-        use_int4_w4a16=use_int4_w4a16,
-        use_int4_w4a8=use_int4_w4a8,
-        per_channel_quant=per_channel_quant,
-        global_num_experts=global_num_experts,
-        expert_map=expert_map,
-        w1_scale=w1_scale,
-        w2_scale=w2_scale,
-        w1_zp=w1_zp,
-        w2_zp=w2_zp,
-        a1_scale=a1_scale,
-        a2_scale=a2_scale,
-        block_shape=block_shape,
-        no_combine=no_combine,
-        routed_scaling_factor=routed_scaling_factor,
-        gemm1_alpha=gemm1_alpha,
-        gemm1_limit=gemm1_limit,
-    )
-```
-
-## 2.4 fused\_moe
-
-`aiter/moe.py` 的 `aiter_moe` 需要调用方自己查配置、自己判断是否需要 shuffle、自己调用 shuffle 函数；`aiter/fused_moe.py` 的 `fused_moe` 把这些判断收进库内部：**可选地**在模型初始化期调用一次 `fused_moe_prepare_weights` 决定权重的 layout（是否 shuffle、按哪种方式 shuffle），之后每次前向只传一个只读的**准备对象** `prepared`，执行阶段不做任何权重 shuffle。两个接口是**相互独立的两个入口**：`fused_moe` 不会调用 `fused_moe_prepare_weights`，是否准备完全由用户决定。
-
-两种使用方式：
-
-| 方式    | 做法                                                                                                                                 | 适用场景                 |
-| ----- | ---------------------------------------------------------------------------------------------------------------------------------- | -------------------- |
-| 不需要 shuffle  | `fused_moe(hidden_states, w1, w2, ..., quant_type=..., w1_scale=..., ...)`（不传 `prepared`）                                            | 权重按 raw 摆放，库内按 raw 路由 |
-| 需要 shuffle | 模型初始化期 `w1p, w2p, prepared = fused_moe_prepare_weights(w1, w2, ...)`，模型运行期 `fused_moe(hidden_states, w1p, w2p, ..., prepared=prepared)` | 推荐；可获得 shuffle 加速，且执行期零 shuffle   |
-
-layout 与后端的对应关系：
-
-| 布局            | 含义           | 可直接消费的后端                                        |
-| ------------- | ------------ | ----------------------------------------------- |
-| `raw`         | 原始摆放，不 shuffle     | asm（查普通表时）、triton、ck，以及 moe\_c 的 w4a16 / fp4 家族 |
-| `asm_shuffle` | asm shuffle 摆放     | asm（查 shuffle 表时）                                      |
-| `marlin`      | marlin 逐专家布局 | moe\_c 的 w8a16 / w8a8 / w4a8 / fp4·w4a8         |
-
-调用关系（两个入口相互独立，由用户在不同时机分别调用）：
-
-```
-模型初始化期（每层一次，可选）
-└── fused_moe_prepare_weights(w1, w2, ...)        # 由用户调用
-    ├── decide_layout(...)                        # 决定 layout：查调优表比较耗时
-    └── _prepare_shuffle(...)                     # 需要 shuffle 时才执行（fused_moe 自用实现）
-        ↓ 输出 (w1p, w2p, prepared)
-模型运行期（每次前向）
-└── fused_moe(hidden_states, w1p, w2p, ..., prepared=prepared)   # 由用户调用
-    ├── 解析 prepared.layout（唯一来源，与张量标记交叉校验）
-    ├── layout 可行性复核
-    ├── plan(...)                                 # marlin → moe_c；asm_shuffle → asm；raw → 候选链
-    └── 执行（零 shuffle）
-```
-
-### 2.4.1 fused\_moe\_prepare\_weights
-
-#### 功能描述
-
-本接口是 `aiter/fused_moe_layout.py` 中的 **MoE 权重准备函数**。它在模型初始化期对每层权重调用一次，完成三件事：
-
-1. **layout 决策**：根据 `quant_kind`、形状、`activation`、`topk` 等信息，用调优表中的实测耗时决定这一层用哪种 layout。两张 asm 表（普通表与 shuffle 表）都覆盖该形状时，比较同档位加权耗时，**收益 ≥5% 才选 shuffle 表**，否则维持普通表。
-2. **一次性 shuffle**：按决策把权重转换成对应 layout（model_dim 非 64 倍数时按 `padded_k` 补齐），返回新的权重张量。
-3. **标记并构造准备对象**：在权重上写入 `weight_layout` 属性标记；返回只读的准备对象 `PreparedMoe`（记录布局、处理后的缩放系数、准备参数签名、决策详情、显卡架构与计算单元数），并对返回的权重只持弱引用。`per_Tensor` 的缩放系数在准备期展开成 per_channel。运行期必须传入 `prepared`：布局与缩放系数都取自它，张量标记只用于交叉校验——标记与 `prepared.layout` 冲突时报错；张量不是准备时那一对（clone / detach / 换设备 / 序列化往返）时告警一次后仍按 `prepared.layout` 执行。
-
-配套的只读接口 `describe_fused_moe_layout(...)` 参数相同但不修改权重，返回 `layout` / `family` / `reason` / `padded_k` / `original_k` / `feasible_layouts` / `weighted_gain` 等诊断信息，用于排查「这一层为什么选了这个 layout」。
-
-#### 参数说明
-
-| 参数                               | 类型/默认值                          | 说明                                                                                      |
-| -------------------------------- | ------------------------------- | --------------------------------------------------------------------------------------- |
-| `w1`                             | `torch.Tensor`                  | GEMM1 权重，形状 `[E, 2*inter_dim, model_dim]`（门控）或 `[E, inter_dim, model_dim]`（非门控）。        |
-| `w2`                             | `torch.Tensor`                  | GEMM2 权重，形状 `[E, model_dim, inter_dim]`。                                                |
-| `quant_type`                     | `QuantType = QuantType.No`      | 权重量化类型，如 `No` / `per_Token` / `per_Tensor` / `per_1x32`。                                |
-| `w1_scale` / `w2_scale`          | `Optional[torch.Tensor] = None` | 量化 scale，参与 `quant_kind` 判定。                                                            |
-| `dtype`                          | `torch.dtype = torch.bfloat16`  | 激活张量数据类型，影响后端匹配。                                                                        |
-| `topk`                           | `int = 8`                       | 每个 token 选中的专家数，是调优表分组键的一部分。                                                            |
-| `activation`                     | `str = "silu"`                  | `activation`，参与后端白名单判定。                                                                        |
-| `expert_mask`                    | `Optional[torch.Tensor] = None` | `expert_mask`；非 `None` 即 `is_ep` 场景。                                                             |
-| `backend`                        | `str = "auto"`                  | 后端偏好：`"auto"` / `"asm"` / `"moe_c"` / `"triton"`；显式指定后该后端不可用即报错。                        |
-| `max_num_tokens`                 | `Optional[int] = None`          | 双表耗时比较的 token 上限；不传则用表内全部档位。                                                            |
-| `block_size_M`                   | `Optional[int] = None`          | 块大小提示。                                                                                  |
-| `doweight_stage1`                | `bool = False`                  | 第一阶段 GEMM 是否应用路由权重。                                                                     |
-| `splitk`                         | `int = 0`                       | 分裂归约开关。                                                                                 |
-| `quant_type_a` / `quant_dtype_a` | `Optional[...] = None`          | 激活侧量化类型。                                                                                |
-| 返回值                              | `Tuple[Tensor, Tensor, PreparedMoe]` | `(w1p, w2p, prepared)`；`prepared.layout` 取值 `raw` / `asm_shuffle` / `marlin`。layout 为 `raw` 时返回原对象，不复制。 |
-
-#### 调用示例
-
-```Python
+```python
+import torch
+from aiter import ActivationType, QuantType
+from aiter.fused_moe import fused_moe, fused_topk
 from aiter.fused_moe_layout import fused_moe_prepare_weights
-from aiter import QuantType
 
-# 加载期：每层调用一次
-w1p, w2p, prepared = fused_moe_prepare_weights(
-    w1, w2, quant_type=QuantType.No, dtype=dtype, topk=topk,
-    activation=activation, max_num_tokens=8192,
-    w1_scale=w1_scale, w2_scale=w2_scale)
-print(f"[layout] layout={prepared.layout}")
+M, E, H, I, K = 8, 64, 1024, 128, 8
+dtype = torch.bfloat16
+w1 = torch.full((E, 2*I, H), 1/H, dtype=dtype, device="cuda")
+w2 = torch.full((E, H, I), 1/I, dtype=dtype, device="cuda")
+options = dict(quant_type=QuantType.No, activation=ActivationType.Silu, dtype=dtype)
+p1, p2, prepared = fused_moe_prepare_weights(w1, w2, topk=K, **options)
+
+x = torch.ones((M, H), dtype=dtype, device="cuda")
+scores = torch.randn((M, E), dtype=torch.float32, device="cuda")
+weights, ids = fused_topk(x, scores, K, True)
+y = fused_moe(x, p1, p2, weights, ids, prepared=prepared, **options)
+assert y.shape == x.shape and y.dtype == dtype
+torch.testing.assert_close(y.float(), torch.nn.functional.silu(x.float()), rtol=0.02, atol=0.01)
 ```
 
-#### **注意事项**
+<a id="norm"></a>
 
-- **必须在目标设备上执行**：调优表的分组键含显卡型号与计算单元数，跨机准备会失效；`prepared` 记录准备时的架构与计算单元数，运行期不一致直接报错。
-- **重复调用安全**：同一对原始权重用同一组参数再次准备命中缓存，原样返回同一组对象（同一对张量、同一个 `prepared`），不做第二次重排；参数变化则从原始权重重新准备。把已重排的权重（带 `marlin` / `asm_shuffle` 标记）再次传给准备函数会报错——重排改变了权重形状（`asm_shuffle` 补齐 K、w8a16 `marlin` 的 uint8 视图），按重排后的形状决策等于描述一个不存在的原始问题。
-- **缩放系数随准备返回**：`prepared.w1_scale` / `prepared.w2_scale` 已按布局处理（`asm_shuffle` 的 `w2_scale` 按补齐后的 K 补零、`per_Tensor` 展开为 per_channel），前向从 `prepared` 取值；传了 `prepared` 就不能再传 `w1_scale` / `w2_scale`。
-- **参数要与运行期一致**：`activation`、`topk`、`expert_mask`（是否专家并行、专家数）、`dtype`、`quant_type` 在准备与运行之间改变会触发运行期报错，并点出具体不一致的字段；`topk` 取运行期 `topk_ids` 的列数（含共享专家时是拼接后的列数）。
+## 3. 归一化与 RoPE
 
-### 2.4.2 fused\_moe
+归一化的范围由最后一维的含义决定。设 `M` 为 token 数，`N` 为特征宽度，`H` 为注意力头数，`D` 为每个头的维度。除特别说明外，同一示例中的输入、权重和输出使用同一设备上的连续张量。
+
+| 任务 | 入口 | 结果位置 |
+|---|---|---|
+| 整行或逐头归一化 | `layernorm2d_fwd`、`rms_norm`、`rmsnorm2d_fwd`、`head_rms_norm` | 返回新张量 |
+| 训练时保留反向所需数据 | `rmsnorm_forward` 或 `rmsnorm_forward_autograd` | 显式获取统计量或由 autograd 保存 |
+| 相加残差后做 RMSNorm | `rmsnorm2d_fwd_with_add`、`fused_add_rms_norm_cu` | 写入独立缓冲区或覆盖原输入 |
+| 归一化后直接量化 | `rmsnorm_quant`、`add_rmsnorm_quant` 以及逐行动态量化接口 | 写入量化数据、scale 和可选残差 |
+| 分别归一化 Q 和 K | `fused_qk_rmsnorm` | 写入两个输出缓冲区 |
+| 应用旋转位置编码 | `rope_cached_2c_fwd_inplace`、`fused_rmsnorm_rope_op`、`fused_qk_rmsnorm_rope`、`fuse_rms_mrope` | 按输入布局和是否融合归一化选择 |
+
+### 3.1 LayerNorm、RMSNorm 与逐头归一化
 
 #### 功能描述
 
-本接口是 `aiter/fused_moe.py` 中的 **MoE 前向算子**，由库内路由自动选择后端（asm / moe\_c / triton），并按权重的 layout 标记决定「哪些后端可以直接消费」：
+`aiter.layernorm2d_fwd` 先对每行减去均值，再按标准差归一化，最后乘 `weight`、加 `bias`。`aiter.rms_norm` 与 `aiter.rmsnorm2d_fwd` 使用相同的 RMSNorm 计算，即 `x * rsqrt(mean(x²) + epsilon) * weight`。
 
-- layout 为 `marlin` → 直连 moe\_c；layout 为 `asm_shuffle` → 直连 asm；layout 为 `raw` → 走完整路由（路由表推荐 / 候选顺序 / triton 兜底）。
-- 运行期只做 **layout 可行性复核**（当前 layout 是否仍在可行集合内），不做任何权重 shuffle；错配直接报错而不是静默修正。
-- 支持 `torch.compile` 包裹：`prepared` 只在 Python 外壳中使用，进入已注册的自定义算子前已拆成布局字符串与缩放系数张量，算子签名不含 Python 对象。
-
-与 `aiter_moe` 的分工差异、设计思路、性能数据与遗留问题见 `docs/fused_moe.md`。
+当多个头并排存放在一行时，`aiter.head_rms_norm` 将每行分成 `H` 组，每组独立计算均方根。以 `N=1024`、`D=128` 为例，每行使用 8 个归一化因子。
 
 #### 参数说明
 
-`fused_moe` 的完整参数见 `aiter/fused_moe.py` 的函数签名，与权重布局相关的主要参数如下：
-
-| 参数                                                | 类型/默认值                                 | 说明                                                    |
-| ------------------------------------------------- | -------------------------------------- | ----------------------------------------------------- |
-| `hidden_states`                                   | `torch.Tensor`                         | 输入激活，形状 `[M, model_dim]`。                             |
-| `w1` / `w2`                                       | `torch.Tensor`                         | 专家权重；使用准备函数时传准备后的结果。                                  |
-| `topk_weight` / `topk_ids`                        | `torch.Tensor`                         | 路由权重与路由结果。                                            |
-| `expert_mask`                                     | `Optional[torch.Tensor] = None`        | `expert_mask`；非 `None` 即 `is_ep` 场景。                           |
-| `activation`                                      | `ActivationType = ActivationType.Silu` | `activation`，必须与准备时一致。                                |
-| `quant_type`                                      | `QuantType = QuantType.No`             | 权重量化类型，必须与准备时一致。                                      |
-| `w1_scale` / `w2_scale` / `a1_scale` / `a2_scale` | `Optional[torch.Tensor] = None`        | 量化 scale。                                             |
-| `w1_zp` / `w2_zp`                                 | `Optional[torch.Tensor] = None`        | gptq 零点。                                              |
-| `dtype`                                           | `Optional[torch.dtype] = None`         | 输出数据类型，空则用 `hidden_states.dtype`。                     |
-| `splitk`                                          | `int = 0`                              | 分裂归约。                                                 |
-| `output`                                          | `Optional[torch.Tensor] = None`        | 输出缓冲，可由调用方预分配。                                        |
-| `prepared`                                        | `PreparedMoe = None`（仅限关键字，签名末尾） | `fused_moe_prepare_weights` 返回的准备对象。传了它，布局与缩放系数都取自它，且不得再传 `w1_scale` / `w2_scale`；不传表示权重按 raw 摆放（权重带非 raw 标记则报错）。 |
-| 返回值                                               | `torch.Tensor`                         | MoE 输出，形状 `[M, model_dim]`。                           |
+| 参数 | 类型或默认值 | 说明 |
+|---|---|---|
+| `input` | FP16 或 BF16，`[M, N]` | 每行对应一个 token。 |
+| `weight` | 同输入类型，`[N]` | 每个通道的缩放权重。逐头归一化也传入完整的 `[H*D]` 权重。 |
+| `bias`、`x_bias` | 同输入类型，`[N]` | 仅用于 LayerNorm。`bias` 加在归一化和缩放之后。`x_bias=None`，传入时先加到输入上。 |
+| `epsilon` | `float` | 加在方差或均方值上的稳定项。 |
+| `norm_head_dim` | 正整数 | 仅用于 `head_rms_norm`。指定 `D`，要求 `N` 是 `D` 的整数倍。 |
+| 返回值 | Tensor，`[M, N]` | 四个入口都返回与输入同形状、同类型的结果。 |
 
 #### 调用示例
 
-```Python
-from aiter.fused_moe import fused_moe
-
-# 方式一：不准备，权重按 raw 处理
-out = fused_moe(hidden_states, w1, w2, topk_weights, topk_ids,
-                activation=activation, quant_type=quant_type,
-                w1_scale=w1_scale, w2_scale=w2_scale)
-
-# 方式二：准备一次，前向传准备对象（推荐）；准备函数返回三元组
-w1p, w2p, prepared = fused_moe_prepare_weights(
-    w1, w2, quant_type=quant_type, dtype=dtype, topk=topk,
-    activation=activation, w1_scale=w1_scale, w2_scale=w2_scale)
-out = fused_moe(hidden_states, w1p, w2p, topk_weights, topk_ids,
-                activation=activation, quant_type=quant_type,
-                prepared=prepared)
-```
-
-#### **注意事项**
-
-- 张量标记与 `prepared.layout` 冲突时抛 `ValueError`（包括标记为 `raw` 而对象为 `marlin` 这种情形），防止错误布局静默执行；已重排的权重不传 `prepared` 同样报错，提示传入准备函数返回的准备对象。
-- 权重经 `clone` / `detach` / 换设备 / 序列化往返后标记丢失，只要仍传 `prepared`，库会告警一次并按 `prepared.layout` 执行；如果权重或缩放系数与该对象不对应，结果会出错，改动权重后请重新准备。
-- 前向的缩放系数取自 `prepared`：`asm_shuffle` 的 `w2_scale` 已在准备期按补齐后的 K 补零、`per_Tensor` 已展开为 per_channel；传了 `prepared` 又传 `w1_scale` / `w2_scale` 会报错。
-- 同一对原始权重用同一组参数再次准备命中缓存，返回同一组对象；把已重排的权重再次传给准备函数会报错，须从原始权重重新准备。
-- `activation` / `topk` / `expert_mask`（是否专家并行、专家数）/ `dtype` / `quant_type` 在准备与运行之间必须一致，否则运行期前置校验报错并点出不一致的字段（如「topk：准备时 8，运行时 4」）；`topk` 取运行期 `topk_ids` 的列数，含共享专家时是拼接后的列数。
-- `asm_shuffle` 与 triton 后端只支持量化激活（`per_token`）：无量化激活（如 `ActivationType.Situ`）会被拒绝。此前在 asm/triton 上用无量化激活的场景，需先量化激活，或显式声明 `raw` 走 ck/triton 的 raw 路径。
-- w8a8 + fp8 且 `model_dim` 不是 64 的倍数时强制 `raw`（moe\_c 按 `padded_k` 补齐的执行路径计算结果错误，错误在 moe\_c 算子实现层、不在 fused\_moe）。
-- 运行期不再做现场重排：未准备的原始权重在 `raw` 不可行时直接报错并提示调用 `fused_moe_prepare_weights`，不提供执行期兜底重排。
-
-### 2.4.3 应用示例
-
-- 布局测试：`op_tests/test_moe_layout_prepare.py`（布局决策方向、按 `padded_k` 补齐、降级、缓存命中与失效、已重排权重二次准备报错、运行期判定与前置校验、只读对象、零重排计数）。
-- quant场景测试（均为「模型初始化期准备一次 + 前向传 `prepared`」）：`op_tests/test_moe.py`、`test_moe_2stage.py `、`test_moe_blockscale.py`、`test_moe_ep.py`、`test_moe_w16a16.py`、`test_moe_w4a8.py`、`test_moe_w8a8.py`、`test_moe_w8a8_blockscale.py`、`test_moe_w8a8_blockscale_fp8.py`、`test_moe_w8a8_blockscale_fp8_shuffle.py`、`test_moe_w8a8_ep.py`、`test_moe_w8a8_fp8_perToken.py`、`test_moe_w8a8_fp8_perToken_shuffle.py`、`test_moe_wna16.py`、`test_moe_wna16_ep.py`、`test_moe_w8a8_test_for_moe_c_torch_compile.py`。
-- 设计思路、性能数据与遗留问题见 `docs/fused_moe.md`。
-
-# 3. Norm
-
-## 3.1 RMSNorm算子介绍
-
-RMSNorm（Root Mean Square Layer Normalization，均方根层归一化）是一种简化版的 Layer Normalization，与 LayerNorm 不同，RMSNorm 只使用均方根（RMS）来缩放输入，不再减去均值（去中心化）。
-
-### 3.1.1 head\_rms\_norm
-
-### 功能描述
-
-head\_rms\_norm 是一种 RMSNorm 变体，针对每个 attention/head 或专家分片做归一化。比全维的 RMSNorm/LayerNorm 更符合多头结构，不计算均值。
-它对输入张量 input 的最后一个维度计算 RMS（根均方值），然后利用 RMS 对激活做归一化：
-normed = input / sqrt(mean(input^2) + eps)
-归一化后再乘以 weight 并加上 bias（若有），结果保持和输入相同形状。
-
-### 参数说明：
-
-| 参数              | 类型/默认值         | 说明     |
-| --------------- | -------------- | ------ |
-| input           | `torch.Tensor` | 输入张量   |
-| weight          | `torch.Tensor` | 权重     |
-| epsilon         | `float`        | 常数     |
-| norm\_head\_dim | `int`          | head维度 |
-| 返回值             | `torch.Tensor` | 归一化结果  |
-
-#### 调用示例
-
-```Python
-out = head_rms_norm(input, weight, eps, head_dim)
-```
-
-### 3.1.2 rmsnorm\_forward\_autograd
-
-### 功能描述
-
-对输入 x 做 RMSNorm，输出归一化结果，并返回 rstd 供反向传播使用
-
-### 参数说明：
-
-| 参数       | 类型/默认值         | 说明                                            |
-| -------- | -------------- | --------------------------------------------- |
-| x        | `torch.Tensor` | 前向输入                                          |
-| weight   | `torch.Tensor` | 权重，可学习缩放参数                                    |
-| epsilon  | `float`        | 常数，防止除0                                       |
-| training | `bool = True`  | true 时保存 rstd 供反向使用，false 时 rstd 为空张量；默认为true |
-| 返回值      | `torch.Tensor` | 归一化结果,  rstd                                  |
-
-#### 调用示例
-
-```Python
-out = rmsnorm_forward_autograd(x, weight, EPS, training=False)
-```
-
-### 3.1.3 rmsnorm\_backward\_autograd
-
-### 功能描述
-
-和rmsnorm\_forward\_autograd配套，根据输出的梯度 grad，计算 RMSNorm 反向传播对输入的梯度和对权重的梯度
-
-### 参数说明：
-
-| 参数     | 类型/默认值         | 说明                      |
-| ------ | -------------- | ----------------------- |
-| grad   | `torch.Tensor` | 损失对输出的梯度                |
-| x      | `torch.Tensor` | 前向时的原始输入                |
-| rstd   | `torch.Tensor` | 前向计算的 1/RMS(x)，避免反向重复计算 |
-| weight | `torch.Tensor` | 前向的权重                   |
-| 返回值    | `torch.Tensor` | 对输入的梯度,  对权重的梯度         |
-
-#### 调用示例
-
-```Python
-dx, dweight = rmsnorm_backward_autograd(grad_out, x, rstd, weight)
-```
-
-### 3.1.4 fused\_add\_rms\_norm\_cu
-
-### 功能描述
-
-推理专用，融合 Add + RMSNorm，将 input 加到 residual 上，结果写回 residual；再对融合后的 residual 做 RMS Norm，然后逐元素乘以 weight，结果写回 input。
-
-### 参数说明：
-
-| 参数       | 类型/默认值         | 说明                   |
-| -------- | -------------- | -------------------- |
-| input    | `torch.Tensor` | 输入：原始数据 / 输出：归一化后的结果 |
-| residual | `torch.Tensor` | 输入：残差连接值 / 输出：更新后的残差 |
-| weight   | `torch.Tensor` | 权重                   |
-| epsilon  | `float`        | 常数，防止除零              |
-
-#### 调用示例
-
-```Python
-aiter.fused_add_rms_norm_cu(input, residual, weight, eps)
-    output = input
-    residual_out = residual
-    return output, residual_out
-```
-
-## 3.2 融合RMSNorm和RoPE算子介绍
-
-融合 RMSNorm 和 RoPE 算子面向 Attention 中 Q/K 张量的推理预处理，一次完成以下计算：
-
-1. 对输入张量的最后一个维度执行 RMSNorm；
-2. 将归一化结果逐元素乘以 RMSNorm weight；
-3. 将相邻两个元素组成复数，并应用旋转位置编码（Rotary Position Embedding，RoPE）；
-4. 将 FP32 中间计算结果转换回 BF16 输出。
-
-算子支持函数式 Torch dispatcher、Meta kernel 和 `torch.compile`。输入的 batch、sequence 和 head 维度可以使用动态 shape，也支持 fused-QKV 经 `chunk` 和 `unflatten` 后产生的非连续视图，但最后一个维度必须连续。
-
-公开调用链如下：
-
-```text
-torch.ops.aiter.fused_rmsnorm_rope
--> Torch dispatcher
--> AITER C++ 实现
--> HIP kernel
-```
-
-该算子仅用于推理，没有注册 backward 实现。调用方应在 `torch.inference_mode()` 环境中使用。
-
-### 3.2.1 fused\_rmsnorm\_rope\_op
-
-### 功能描述
-
-对单个 Q 或 K 张量执行融合 RMSNorm 和 RoPE，并由算子内部分配输出张量。推荐通过 `aiter.fused_rmsnorm_rope_op` 或 `torch.ops.aiter.fused_rmsnorm_rope` 调用。
-
-计算过程可表示为：
-
-```text
-normalized = input * rsqrt(mean(input^2, dim=-1) + eps)
-scaled = normalized * input_weight
-output = RoPE(scaled, freqs)
-```
-
-### 参数说明
-
-| 参数             | 类型/默认值         | 说明                                                                                             |
-| -------------- | -------------- | ---------------------------------------------------------------------------------------------- |
-| `input`        | `torch.Tensor` | 输入张量，shape 为 `[batch, sequence, num_head, 128]`，dtype 为 `torch.bfloat16`，要求 `stride(-1) == 1`。 |
-| `input_weight` | `torch.Tensor` | RMSNorm 权重，shape 为 `[128]`，dtype 为 `torch.bfloat16`，要求连续。                                      |
-| `freqs`        | `torch.Tensor` | RoPE 频率，shape 为 `[至少 sequence, 128]`，dtype 为 `torch.float32`，要求连续；最后一维按实部、虚部交替排列。              |
-| `eps`          | `float = 1e-6` | RMSNorm 数值稳定常数，必须大于或等于 0。                                                                      |
-| 返回值            | `torch.Tensor` | 输出张量，shape 和 dtype 与 `input` 相同。                                                               |
-
-### 调用示例
-
-通过 AITER Python API 调用：
-
-```Python
+```python
 import torch
+import torch.nn.functional as F
 import aiter
 
-with torch.inference_mode():
-    output = aiter.fused_rmsnorm_rope_op(
-        input,
-        input_weight,
-        freqs,
-        eps=1e-6,
-    )
+M, N, D = 8, 1024, 128
+x = torch.randn(M, N, dtype=torch.float16, device="cuda")
+w = torch.ones(N, dtype=x.dtype, device=x.device)
+bias = torch.zeros_like(w)
+eps = 1e-5
+ln = aiter.layernorm2d_fwd(x, w, bias, eps)
+rms = aiter.rms_norm(x, w, eps)
+rms2d = aiter.rmsnorm2d_fwd(x, w, eps)
+heads = aiter.head_rms_norm(x, w, eps, D)
+
+torch.testing.assert_close(ln, F.layer_norm(x, (N,), w, bias, eps),
+                           rtol=0.01, atol=0.01)
+torch.testing.assert_close(rms, rms2d)
+xh = x.float().reshape(M, N // D, D)
+ref = xh * torch.rsqrt(xh.square().mean(-1, keepdim=True) + eps)
+torch.testing.assert_close(heads.float(), ref.reshape(M, N) * w.float(),
+                           rtol=0.01, atol=0.01)
 ```
 
-通过 Torch dispatcher 直接调用：
-
-```Python
-with torch.inference_mode():
-    output = torch.ops.aiter.fused_rmsnorm_rope(
-        input,
-        input_weight,
-        freqs,
-        1e-6,
-    )
-```
-
-### 3.2.2 fused\_qk\_rmsnorm\_rope
-
-### 功能描述
-
-在一次 kernel launch 中分别对 Q 和 K 执行融合 RMSNorm 和 RoPE。Q 和 K 使用各自的 RMSNorm weight，并共享同一份 RoPE freqs。
-
-该接口用于减少 Q/K 分别调用单输入算子产生的 kernel launch 开销，推荐通过 `aiter.fused_qk_rmsnorm_rope` 或 `torch.ops.aiter.fused_qk_rmsnorm_rope` 调用。
-
-### 参数说明
-
-| 参数         | 类型/默认值                              | 说明                                                                                               |
-| ---------- | ----------------------------------- | ------------------------------------------------------------------------------------------------ |
-| `q`        | `torch.Tensor`                      | Q 输入张量，shape 为 `[batch, sequence, num_head, 128]`，dtype 为 `torch.bfloat16`，要求 `stride(-1) == 1`。 |
-| `k`        | `torch.Tensor`                      | K 输入张量，shape、dtype 和 device 必须与 `q` 相同，要求 `stride(-1) == 1`。                                     |
-| `q_weight` | `torch.Tensor`                      | Q 的 RMSNorm 权重，shape 为 `[128]`，dtype 为 `torch.bfloat16`，要求连续。                                    |
-| `k_weight` | `torch.Tensor`                      | K 的 RMSNorm 权重，shape 为 `[128]`，dtype 为 `torch.bfloat16`，要求连续。                                    |
-| `freqs`    | `torch.Tensor`                      | Q/K 共享的 RoPE 频率，shape 为 `[至少 sequence, 128]`，dtype 为 `torch.float32`，要求连续。                       |
-| `eps`      | `float = 1e-6`                      | RMSNorm 数值稳定常数，必须大于或等于 0。                                                                        |
-| 返回值        | `Tuple[torch.Tensor, torch.Tensor]` | 返回 `(q_output, k_output)`，两个输出分别与 `q` 和 `k` 的 shape、dtype 相同。                                    |
-
-### 调用示例
-
-```Python
-import torch
-import aiter
-
-with torch.inference_mode():
-    q_output, k_output = aiter.fused_qk_rmsnorm_rope(
-        q,
-        k,
-        q_weight,
-        k_weight,
-        freqs,
-        eps=1e-6,
-    )
-```
-
-### 3.2.3 fused-QKV非连续视图
-
-### 功能描述
-
-启用 QKV projection 融合后，Q、K、V 通常由同一个张量通过 `chunk` 得到。此时 Q 和 K 不是完整连续张量，但最后一个维度仍然连续。融合算子可以直接读取此类视图，不需要调用 `contiguous()` 产生额外复制。
-
-### 调用示例
-
-```Python
-q, k, v = (
-    tensor.unflatten(-1, (num_heads, head_dim))
-    for tensor in fused_qkv.chunk(3, dim=-1)
-)
-
-assert not q.is_contiguous()
-assert not k.is_contiguous()
-assert q.stride(-1) == 1
-assert k.stride(-1) == 1
-
-with torch.inference_mode():
-    q_output, k_output = aiter.fused_qk_rmsnorm_rope(
-        q,
-        k,
-        q_weight,
-        k_weight,
-        freqs,
-        eps=1e-6,
-    )
-```
-
-若最后一个维度不连续，算子会明确报错，不会在 AITER 内静默 fallback。
-
-### 3.2.4 torch.compile支持
-
-函数式算子提供 Meta kernel，可以保留在 FX graph 中，并支持 `torch.compile(fullgraph=True)`。
-
-### 调用示例
-
-```Python
-@torch.inference_mode()
-def fn(q, k, q_weight, k_weight, freqs):
-    return torch.ops.aiter.fused_qk_rmsnorm_rope(
-        q,
-        k,
-        q_weight,
-        k_weight,
-        freqs,
-        1e-6,
-    )
-
-compiled_fn = torch.compile(
-    fn,
-    fullgraph=True,
-    dynamic=False,
-)
-
-q_output, k_output = compiled_fn(
-    q,
-    k,
-    q_weight,
-    k_weight,
-    freqs,
-)
-```
-
-### 3.2.5 兼容out接口
-
-为兼容已有调用，AITER 保留预分配 output 的旧接口：
-
-```Python
-output = torch.empty_like(input)
-aiter.fused_rmsnorm_rope(
-    input,
-    input_weight,
-    freqs,
-    output,
-)
-```
-
-旧接口将结果写入调用方提供的 `output`，不返回新的张量。新代码推荐使用函数式接口 `aiter.fused_rmsnorm_rope_op`。
-
-### 3.2.6 fuse\_rms\_mrope
-
-### 功能描述
-
-RMSNorm + Multimodal RoPE (M-RoPE) 融合算子，对 Q/K 按 head 做归一化后再施加旋转位置编码，减少中间写回。
-
-### 参数说明：
-
-| 参数                        | 类型/默认值         | 说明                                    | <br /> | <br />                          |
-| ------------------------- | -------------- | ------------------------------------- | :----- | :------------------------------ |
-| q                         | `torch.Tensor` | Query，in-place 输出                     | <br /> | <br />                          |
-| k                         | `torch.Tensor` | Key，in-place 输出                       | <br /> | <br />                          |
-| cos / sin                 | `torch.Tensor` | 三维位置的旋转表，第 0 维依次为 t / h / w（时间、高度、宽度） | <br /> | <br />                          |
-| mrope\_section            | `list`         | 划分 half-dim 上哪些通道用哪路位置编码              | <br /> | <br />                          |
-| head\_size                | `int`          | 每个 attention head 的维度                 | <br /> | <br />                          |
-| is\_interleaved           | `bool`         | M-RoPE 通道布局：False 为连续分段 \[t           | h      | w]；True 为按 %3 交错（h→1，w→2，其余用 t） |
-| weight\_q / weight\_k     | `torch.Tensor` | Q/K 各自 RMSNorm 的 γ（scale）             | <br /> | <br />                          |
-| residual\_q / residual\_k | `torch.Tensor` | Norm 前残差（可选）                          | <br /> | <br />                          |
-| epsilon                   | `float`        | RMSNorm 数值稳定项，默认 1e-6                 | <br /> | <br />                          |
-
-#### 调用示例
-
-```Python
-fuse_rms_mrope(
-        q_opt, k_opt, cos, sin, mrope_section, head_size,
-        is_interleaved, weight_q, weight_k, residual_q_opt, residual_k_opt, epsilon
-    )
-```
-
-# 4. Activition
-
-## 4.1 SwiGLU
-
-### 4.1.1 moe\_swiglu\_dynamic\_quant\_wrapper
-
-### 功能描述
-
-针对 MoE 模型中 SwiGLU 激活函数的融合算子，一次性完成：
-
-1. SwiGLU 激活计算
-2. 按 expert 的 smooth 缩放
-3. 按 token 的动态 int8 量化
-
-### 参数说明：
-
-| 参数                     | 类型/默认值         | 说明                                         |
-| ---------------------- | -------------- | ------------------------------------------ |
-| scatter\_tokens        | `torch.Tensor` | 主输入张量，前 d 列是 gate 投影（送入 silu），后 d 列是 up 投影 |
-| smooth                 | `torch.Tensor` | 每个 expert 的平滑缩放因子                          |
-| experts\_tokens\_count | `torch.Tensor` | 每个 expert 分到的 token 数量                     |
-| experts\_tokens\_start | `torch.Tensor` | 每个 expert 的 token 起始索引                     |
-| beta                   | `float`        | 保留参数                                       |
-| 返回值：output             | `torch.Tensor` | 输出张量（预分配），存放量化后的 SwiGLU 结果                 |
-| 返回值：scales             | `torch.Tensor` | 每个 token 的量化缩放因子（预分配）                      |
-
-#### 调用示例
-
-```Python
-output, scales = moe_swiglu_dynamic_quant_wrapper(scatter_tokens, smooth, experts_tokens_count, experts_tokens_start)
-```
-
-### 4.1.2 add\_swiglu
+### 3.2 RMSNorm 前向与反向
 
 #### 功能描述
 
-融合两个同形状张量的逐元素加法与 split-half SwiGLU，支持一阶自动求导。
-适用于 LoRA 主干投影输出与增量相加后执行激活的场景；不是 GEMM epilogue，
-也不是交错布局或带裁剪的 SwiGLU 变体。等价参考表达式为：
-
-```Python
-gate, up = (base + delta).chunk(2, dim=-1)
-out = torch.nn.functional.silu(gate) * up
-```
+由 PyTorch 管理梯度时使用 `aiter.rmsnorm_forward_autograd`，其返回值只有归一化结果。需要自己组织反向计算时，调用 `aiter.rmsnorm_forward` 取得 `y` 和 `rstd`，再把前向保存的 `x`、`rstd` 和 `weight` 传给 `aiter.rmsnorm_backward_autograd`。
 
 #### 参数说明
 
-| 参数      | 类型             | 说明                                                             |
-| ------- | -------------- | -------------------------------------------------------------- |
-| `base`  | `torch.Tensor` | 连续的 FP16/BF16 CUDA/HIP 张量，shape 为 `(..., 2 * D)`，至少二维，`D > 0`。 |
-| `delta` | `torch.Tensor` | 与 `base` 的 shape、dtype、device 相同，且连续。不支持广播或隐式类型转换。             |
-| 返回值     | `torch.Tensor` | shape 为 `(..., D)`，dtype、device 与输入一致。                         |
+| 参数 | 类型或默认值 | 说明 |
+|---|---|---|
+| `x`、`weight` | FP16 或 BF16，`[M, N]`、`[N]` | 同类型。该组前向接口要求 `N >= 64`。 |
+| `eps` 或 `epsilon` | `float` | `rmsnorm_forward` 使用 `eps`，自动求导接口使用 `epsilon`。 |
+| `training` | `bool` | 显式前向必传，自动求导入口默认为 `True`。需反向计算时设为 `True`。 |
+| `grad`、`rstd` | 与 `y` 同形状同类型、FP32 `[M]` | 分别为上游梯度和每行保存的 `1/sqrt(mean(x²)+eps)`。 |
+| 前向返回值 | `(y, rstd)` 或 `y` | 显式前向固定返回二元组，`training=False` 时 `rstd` 为空。自动求导入口只返回 `y`。 |
+| 反向返回值 | `(dx, dweight)` | 显式反向返回输入梯度和权重梯度。自动求导时从对应叶子张量的 `.grad` 读取。 |
 
 #### 调用示例
 
-```Python
+```python
+import torch
+import aiter
+
+x = torch.randn(1024, 1024, device="cuda", dtype=torch.float16)
+w = torch.ones(x.shape[1], dtype=x.dtype, device=x.device)
+eps = 1e-5
+dy = torch.randn_like(x)
+
+y, rstd = aiter.rmsnorm_forward(x, w, eps, training=True)
+assert rstd.shape == (x.shape[0],) and rstd.dtype == torch.float32
+dx, dw = aiter.rmsnorm_backward_autograd(dy, x, rstd, w)
+
+x.requires_grad_()
+w.requires_grad_()
+y_auto = aiter.rmsnorm_forward_autograd(x, w, eps, training=True)
+y_auto.backward(dy)
+torch.testing.assert_close(y_auto.detach(), y)
+torch.testing.assert_close(x.grad, dx, rtol=0.01, atol=0.01)
+torch.testing.assert_close(w.grad, dw, rtol=0.01, atol=0.01)
+```
+
+### 3.3 残差相加与 RMSNorm
+
+#### 功能描述
+
+两种调用都先计算 `z = input + residual_in`，再计算 `RMSNorm(z)`。需要保留原始输入时使用 `aiter.rmsnorm2d_fwd_with_add`。允许覆盖输入时可用 `aiter.fused_add_rms_norm_cu` 节省两个输出缓冲区。
+
+#### 参数说明
+
+| 参数 | 类型或默认值 | 说明 |
+|---|---|---|
+| `input`、`residual_in` | FP16 或 BF16，`[M, N]` | 形状和类型相同。原地接口分别写回归一化结果与相加后的残差。 |
+| `out`、`residual_out` | 同输入类型，`[M, N]` | 独立输出接口中分别保存归一化结果和 `z`。 |
+| `weight`、`epsilon` | 同输入类型 `[N]`、`float` | 归一化权重与稳定项。 |
+| 返回值 | `None` | 结果写入上面指定的两块内存。 |
+
+#### 调用示例
+
+```python
+import torch
+import aiter
+
+x = torch.randn(8, 1024, device="cuda", dtype=torch.float16)
+r = torch.randn_like(x)
+w = torch.ones(x.shape[1], device=x.device, dtype=x.dtype)
+y, z = torch.empty_like(x), torch.empty_like(r)
+aiter.rmsnorm2d_fwd_with_add(y, x, r, z, w, 1e-5)
+torch.testing.assert_close(z, x + r)
+
+x_inplace, r_inplace = x.clone(), r.clone()
+aiter.fused_add_rms_norm_cu(x_inplace, r_inplace, w, 1e-5)
+torch.testing.assert_close(r_inplace, z)
+torch.testing.assert_close(x_inplace, y, rtol=0.01, atol=0.01)
+```
+
+### 3.4 RMSNorm 与动态量化
+
+#### 功能描述
+
+`aiter.rmsnorm2d_fwd_with_dynamicquant` 和 `aiter.rmsnorm2d_fwd_with_add_dynamicquant` 逐行量化。`aiter.rmsnorm_quant` 和 `aiter.add_rmsnorm_quant` 还支持把一行划分成多组，分别计算 scale。带残差的入口同时保存相加后的浮点张量，供下一层使用。
+
+#### 参数说明
+
+| 参数 | 类型或默认值 | 说明 |
+|---|---|---|
+| `input`、`weight`、`epsilon` | FP16 或 BF16 `[M, N]`、同类型 `[N]`、`float` | 输入、权重和稳定项。`rmsnorm_quant` 与 `add_rmsnorm_quant` 要求 `N <= 8192`。 |
+| `residual_in`、`residual_out` | 与输入同形状同类型 | 只在带残差的两个入口中传入，分别表示原始残差与相加结果。 |
+| `out` | 量化数据 `[M, N]` | 例中使用 INT8。`rmsnorm_quant` 与 `add_rmsnorm_quant` 在支持 FP8 的环境也可写入 E4M3FN。 |
+| `yscale` 或 `scale` | FP32 | 逐行时预分配 `[M, 1]`。按大小为 `G` 的组量化时，默认布局为 `[M, N/G]`。 |
+| `group_size` | `0` | 后两个入口的可选参数。0 表示逐行，分组时选能整除 `N` 的受支持组长，如 32 或 128。 |
+| `shuffle_scale`、`gemma_norm` | 均为 `False` | 后两个入口可设置。分组时开启 `shuffle_scale` 将 FP32 scale 按 `[N/G, M]` 写回。`gemma_norm=True` 使用 `1 + weight`。 |
+| 返回值 | `None` | 将结果写入 `out`、缩放因子缓冲和可选的 `residual_out`。 |
+
+#### 调用示例
+
+下面保持相同的输入宽度。逐行量化需要 1 个 scale，分组量化需要 8 个。示例依次复用输出缓冲区，复用前先检查结果。
+
+```python
+import torch
+import aiter
+
+M, N, G = 8, 1024, 128
+x = torch.randn(M, N, device="cuda", dtype=torch.bfloat16)
+r, z = torch.randn_like(x), torch.empty_like(x)
+w = torch.ones(N, device=x.device, dtype=x.dtype)
+out = torch.empty_like(x, dtype=torch.int8)
+s = torch.empty(M, 1, device=x.device, dtype=torch.float32)
+sg = torch.empty(M, N // G, device=x.device, dtype=torch.float32)
+
+aiter.rmsnorm2d_fwd_with_dynamicquant(out, x, s, w, 1e-5)
+assert (s > 0).all() and out.dtype == torch.int8
+aiter.rmsnorm2d_fwd_with_add_dynamicquant(out, x, r, z, s, w, 1e-5)
+torch.testing.assert_close(z, x + r)
+aiter.rmsnorm_quant(out, x, sg, w, 1e-5, group_size=G)
+assert (sg > 0).all()
+z.fill_(float("nan"))
+sg.fill_(float("nan"))
+aiter.add_rmsnorm_quant(out, x, r, z, sg, w, 1e-5, group_size=G)
+torch.testing.assert_close(z, x + r)
+assert torch.isfinite(sg).all() and (sg > 0).all()
+```
+
+### 3.5 Q 和 K 独立归一化
+
+#### 功能描述
+
+`aiter.fused_qk_rmsnorm` 对 Q 和 K 分别使用各自的行宽、权重和稳定项。适合直接接收 QKV 投影拆出的两个二维视图。调用公开入口时准备两个输出缓冲区。
+
+#### 参数说明
+
+| 参数 | 类型或默认值 | 说明 |
+|---|---|---|
+| `q`、`k` | FP16 或 BF16，`[M, Nq]`、`[M, Nk]` | 两者行数相同，末维连续，宽度可以不同。 |
+| `q_weight`、`k_weight` | 同输入类型，`[Nq]`、`[Nk]` | 分别对 Q、K 各自的整行做缩放。 |
+| `q_epsilon`、`k_epsilon` | `float` | 建议分别显式传入两个稳定项。 |
+| `q_out_quantized`、`k_out` | 分别与 `q`、`k` 同形状同类型 | 保留 `quant_type=None` 的非量化用法。参数 `q_out_quantized` 在此处存放浮点 Q 结果。 |
+| 返回值 | `None` | 从两个预分配缓冲区读取归一化结果。 |
+
+#### 调用示例
+
+```python
+import torch
+import aiter
+
+qkv = torch.randn(4, 2048, device="cuda", dtype=torch.float16)
+q, k, v = qkv.split([1024, 512, 512], dim=-1)
+wq = torch.ones(1024, device=q.device, dtype=q.dtype)
+wk = torch.ones(512, device=k.device, dtype=k.dtype)
+qo, ko = torch.empty_like(q), torch.empty_like(k)
+aiter.fused_qk_rmsnorm(
+    q_out_quantized=qo, q=q, q_weight=wq, q_epsilon=1e-5,
+    k_out=ko, k=k, k_weight=wk, k_epsilon=1e-5,
+)
+for src, dst in [(q, qo), (k, ko)]:
+    ref = src.float() * torch.rsqrt(src.float().square().mean(-1, keepdim=True) + 1e-5)
+    torch.testing.assert_close(dst.float(), ref, rtol=0.01, atol=0.01)
+```
+
+### 3.6 复用三角函数表的原地 RoPE
+
+#### 功能描述
+
+`aiter.rope_cached_2c_fwd_inplace` 让两个序列优先的张量共用已计算好的余弦表和正弦表。旋转结果分别写回两个输入，适用于只需要位置编码的 Q、K。
+
+#### 参数说明
+
+| 参数 | 类型或默认值 | 说明 |
+|---|---|---|
+| `input_x`、`input_y` | FP16 或 BF16，`[S, B, Hx, D]`、`[S, B, Hy, D]` | `S` 是序列长度，`B` 是批大小。头数可以不同，其他维度相同。 |
+| `cos`、`sin` | 同类型的两张表，`[S, 1, 1, F]` | 示例用 FP16。表沿批维和头维共享。 |
+| `rotate_style` | `0` 或 `1` | 0 按前后半维度配对（NeoX），1 按相邻奇偶维度配对（GPT-J）。 |
+| `reuse_freqs_front_part` | `bool` | `True` 时旋转宽度为 `2*F`，每对通道复用一个频率。`False` 时旋转宽度为 `F`。 |
+| `nope_first` | `bool` | 旋转宽度小于 `D` 时，`True` 保留前段不动，`False` 保留后段不动。 |
+| 返回值 | `None` | 调用后直接使用 `input_x` 与 `input_y`。 |
+
+#### 调用示例
+
+用余弦为 0、正弦为 1 的表旋转 90°。前后半向量组成的数对 `(a, b)` 应变为 `(-b, a)`。
+
+```python
+import torch
+import aiter
+
+q = torch.ones(8, 1, 4, 128, device="cuda", dtype=torch.float16)
+k = torch.ones(8, 1, 2, 128, device=q.device, dtype=q.dtype)
+cos = torch.zeros(8, 1, 1, 64, device=q.device, dtype=q.dtype)
+sin = torch.ones_like(cos)
+result = aiter.rope_cached_2c_fwd_inplace(q, k, cos, sin, 0, True, False)
+assert result is None
+for x in (q, k):
+    assert (x[..., :64] == -1).all() and (x[..., 64:] == 1).all()
+```
+
+### 3.7 融合 RMSNorm 与 RoPE
+
+#### 功能描述
+
+单个 Q 或 K 使用 `aiter.fused_rmsnorm_rope_op`。当 Q 和 K 的形状相同时，`aiter.fused_qk_rmsnorm_rope` 可在一次调用中完成两者的处理。两种入口都沿每个头的最后一维归一化，乘权重后将相邻元素配成复数并旋转。中间计算使用 FP32，最终输出 BF16。此组接口用于推理。
+
+#### 参数说明
+
+| 参数 | 类型或默认值 | 说明 |
+|---|---|---|
+| `input` 或 `q`、`k` | BF16，`[B, S, H, 128]` | 批维在前。允许从融合 QKV 中拆出的非连续视图，要求 `stride(-1) == 1`。双输入的形状必须相同。 |
+| `input_weight` 或 `q_weight`、`k_weight` | 连续 BF16，`[128]` | 同一输入的所有头共用一组权重。 |
+| `freqs` | 连续 FP32，`[L, 128]` | `L >= S`。每行 64 组交替存放的余弦和正弦值，两路输入共享。 |
+| `eps` | `1e-6` | 非负的稳定项。 |
+| 返回值 | Tensor 或二元组 | 单输入返回与输入同形状同类型的结果。双输入返回 `(q_output, k_output)`。兼容接口 `aiter.fused_rmsnorm_rope` 将结果写入第 4 个参数 `output`，返回 `None`。 |
+
+#### 调用示例
+
+下例从融合 QKV 投影取出 Q、K，直接用视图计算。单输入的函数式接口和预分配接口分别用于核对 Q、K 的结果。
+
+```python
+import torch
+import aiter
+
+B, S, H, D = 1, 16, 4, 128
+qkv = torch.randn(B, S, 3 * H * D, device="cuda", dtype=torch.bfloat16)
+q, k, v = [part.unflatten(-1, (H, D)) for part in qkv.chunk(3, dim=-1)]
+assert not q.is_contiguous() and q.stride(-1) == 1
+wq = torch.ones(D, device=q.device, dtype=q.dtype)
+wk = torch.ones_like(wq)
+pos = torch.arange(S, device=q.device, dtype=torch.float32)
+inv_freq = 10000.0 ** (-torch.arange(0, D, 2, device=q.device).float() / D)
+angles = pos[:, None] * inv_freq[None, :]
+freqs = torch.stack((angles.cos(), angles.sin()), dim=-1).flatten(1).contiguous()
+
+with torch.inference_mode():
+    qo, ko = aiter.fused_qk_rmsnorm_rope(q, k, wq, wk, freqs)
+    q_single = aiter.fused_rmsnorm_rope_op(q, wq, freqs)
+    k_buffer = torch.empty_like(k)
+    aiter.fused_rmsnorm_rope(k, wk, freqs, k_buffer)
+    torch.testing.assert_close(qo, q_single, rtol=0.02, atol=0.02)
+    torch.testing.assert_close(ko, k_buffer, rtol=0.02, atol=0.02)
+```
+
+#### 使用 torch.compile
+
+先在计算图外调用 `aiter.load_fused_rmsnorm_rope_ops()` 注册函数式算子。随后可在图内使用 `torch.ops.aiter.fused_rmsnorm_rope` 或 `torch.ops.aiter.fused_qk_rmsnorm_rope`。下例固定输入形状，用同一份频率表对比编译前后的结果。
+
+```python
+import torch
+import aiter
+
+aiter.load_fused_rmsnorm_rope_ops()
+
+def rotate(q, k, wq, wk, freqs):
+    return torch.ops.aiter.fused_qk_rmsnorm_rope(q, k, wq, wk, freqs, 1e-6)
+
+q = torch.randn(1, 16, 4, 128, device="cuda", dtype=torch.bfloat16)
+k = torch.randn_like(q)
+wq = torch.ones(128, device=q.device, dtype=q.dtype)
+wk = torch.ones_like(wq)
+freqs = torch.zeros(16, 128, device=q.device, dtype=torch.float32)
+freqs[:, 0::2] = 1.0
+with torch.inference_mode():
+    ref = rotate(q, k, wq, wk, freqs)
+    compiled = torch.compile(rotate, fullgraph=True, dynamic=False)
+    result = compiled(q, k, wq, wk, freqs)
+    torch.testing.assert_close(result, ref, rtol=0.02, atol=0.02)
+```
+
+### 3.8 多模态旋转位置编码 fuse_rms_mrope
+
+#### 功能描述
+
+对多模态序列，`fuse_rms_mrope` 先按需加入残差，再按头做 RMSNorm，最后按时间、高度、宽度三组位置计算旋转。Q、K 可以有不同的头数，旋转配对使用每个头的前后两半。
+
+#### 参数说明
+
+| 参数 | 类型或默认值 | 说明 |
+|---|---|---|
+| `q`、`k` | `[T, Hq*D]`、`[T, Hk*D]` | `T` 为 token 数。示例使用连续 BF16，所有张量的类型须相同。 |
+| `cos`、`sin` | `[3, T, D/2]` | 第 0 维依次为时间、高度、宽度。 |
+| `mrope_section`、`head_size` | 三个非负整数的列表、整数 | 三段长度之和为 `D/2`，`D=head_size` 可取 64 或 128。 |
+| `is_interleaved` | `bool` | `False` 时按三段连续选取频率。`True` 时在各段指定的范围内交错选取高度和宽度频率，其他位置使用时间频率。 |
+| `weight_q`、`weight_k` | `[D]` | Q、K 的逐头归一化权重。 |
+| `residual_q`、`residual_k` | 默认为 `None` | 成对传入或同时省略。形状分别与 Q、K 一致，算子只读取残差。 |
+| `epsilon` | `1e-6` | 大于 0 的稳定项。 |
+| 返回值 | `None` | 两路结果分别写回 `q` 和 `k`。 |
+
+#### 调用示例
+
+下面用 8 个 token 的三维坐标构造分段旋转表。每个头的 64 对通道中，前 16 对使用时间位置，其后各 24 对分别使用高度、宽度位置。
+
+```python
+import torch
+from aiter.ops.fuse_rms_mrope import fuse_rms_mrope
+
+T, D = 8, 128
+q = torch.randn(T, 4 * D, device="cuda", dtype=torch.bfloat16)
+k = torch.randn(T, D, device=q.device, dtype=q.dtype)
+wq = torch.ones(D, device=q.device, dtype=q.dtype)
+wk = torch.ones_like(wq)
+i = torch.arange(T, device=q.device)
+positions = torch.stack((i // 4, (i // 2) % 2, i % 2)).float()
+inv_freq = 10000.0 ** (-torch.arange(0, D, 2, device=q.device).float() / D)
+angles = positions[..., None] * inv_freq
+cos, sin = angles.cos().to(q.dtype), angles.sin().to(q.dtype)
+q0, k0 = q.clone(), k.clone()
+with torch.inference_mode():
+    fuse_rms_mrope(q, k, cos, sin, [16, 24, 24], D, False, wq, wk)
+assert not torch.equal(q, q0) and not torch.equal(k, k0)
+assert torch.isfinite(q).all() and torch.isfinite(k).all()
+```
+
+<a id="activation"></a>
+
+## 4. 激活
+
+| 输入和任务 | 接口 | 输出 |
+|---|---|---|
+| 已拼接的门控分支和上投影分支 | `silu_and_mul` | 写入半宽张量 |
+| 两路投影先相加，再执行门控激活 | `add_swiglu` | 返回可求导张量 |
+| token 已按专家连续排列 | `moe_swiglu_dynamic_quant` 及其包装函数 | INT8 激活和逐 token 缩放因子 |
+| 每行 logits 转换为概率 | `softmax`、`softmax_out` | 与输入同形状的概率矩阵 |
+
+### 4.1 门控激活 silu_and_mul
+
+#### 功能描述
+
+`aiter.silu_and_mul(out, input, limit=0.0)` 将 `input` 的前一半作为 gate，后一半作为 up，逐元素计算 `SiLU(gate) * up`。完整调用和数值校验见 [1.4](#quickstart)。
+
+#### 参数说明
+
+| 参数 | 类型或默认值 | 说明 |
+|---|---|---|
+| `input` | 连续 FP16 或 BF16，`[..., 2*D]` | 最后一维按前后两半存放 |
+| `limit` | `float`，默认 `0.0` | 0 表示不裁剪。为正时，对 gate 限制上界，对 up 裁剪到 `[-limit, limit]` |
+| `out` | 连续张量，`[..., D]` | 与输入同类型、同设备，存储不重叠。函数返回 `None` |
+
+### 4.2 先相加再激活 add_swiglu
+
+#### 功能描述
+
+适合主干投影与已缩放的 LoRA 增量。先计算 `base + delta`，再对结果执行门控激活。支持对一路或两路输入做一阶求导。
+
+#### 参数说明
+
+| 参数 | 类型或形状 | 说明 |
+|---|---|---|
+| `base`、`delta` | 连续 FP16 或 BF16，`[..., 2*D]` | 至少二维，两者形状和类型相同，`D > 0` |
+| 返回值 | 同类型，`[..., D]` | 不修改输入 |
+
+#### 调用示例
+
+```python
 import torch
 from aiter.ops.triton.add_swiglu import add_swiglu
 
 base = torch.randn(128, 512, device="cuda", dtype=torch.bfloat16)
 delta = torch.randn_like(base).requires_grad_()
-out = add_swiglu(base, delta)
-out.float().sum().backward()
+y = add_swiglu(base, delta)
+y.float().sum().backward()
+assert y.shape == (128, 256) and delta.grad.shape == base.shape
 ```
 
-#### 注意事项与测试
+### 4.3 按专家执行 SwiGLU 和动态量化
 
-- 不修改输入，支持空的前导维度及任一或两个输入求导；不支持高阶梯度，未承诺 fullgraph compile/export 兼容性。
-- 显式保留加法、SiLU 等中间结果的输入 dtype 舍入边界；指数等运算仍可能与其他后端不同，不保证逐位一致。
-- 反向保存两个输入并重算加法，不额外保存相加结果；峰值显存收益取决于实际张量生命周期。
-- 上层应分别传入 `base`、`delta`，保留 LoRA scaling、dtype 和模块 hooks 语义。
-- gfx936 用户验证：独立测试 25 项、DiffSynth 集成测试 4 项通过；实际训练反馈 loss 无异常，单步约减少 0.3 s。该结果为特定工作负载反馈，不是通用性能保证。
+#### 功能描述
 
-在已配置 AITER 的环境中，选择空闲卡执行（下例为卡 1）：
+`moe_swiglu_dynamic_quant` 对每行计算门控激活，乘以所属专家的平滑系数，再按行量化到 INT8。上游应先将同一专家的 token 排到一起。已有输出缓冲时直接调用原接口，需要自动分配时用 `moe_swiglu_dynamic_quant_wrapper`。
 
-```Bash
-HIP_VISIBLE_DEVICES=1 python -m pytest -q -s op_tests/test_add_swiglu_training.py
+#### 参数说明
+
+| 参数 | 类型或形状 | 说明 |
+|---|---|---|
+| `scatter_tokens` | FP16 或 BF16，`[T, 2*D]` | 各专家的 token 行，按 gate、up 顺序拼接 |
+| `smooth` | FP32，`[E, D]` | 各专家逐通道平滑系数 |
+| `experts_tokens_count`、`experts_tokens_start` | int32，各 `[E]` | 各专家的行数和起始行，行区间应覆盖输入且互不重叠 |
+| `beta` | `float` | 保留参数。直接调用传 `1.0`，包装函数默认 `1.0` |
+| `output`、`scales` | INT8 `[T, D]`、FP32 `[T]` | 直接调用写回两者并返回 `None`。包装函数返回 `(output, scales)`，反量化时按行乘 `scales[:, None]` |
+
+#### 调用示例
+
+下面 4 个专家各接收 64 行。两次调用展示两种输出管理方式，实际使用时选其一。
+
+```python
+import torch
+import aiter
+
+x = torch.ones(256, 1024, dtype=torch.float16, device="cuda")
+smooth = torch.ones(4, 512, dtype=torch.float32, device=x.device)
+counts = torch.full((4,), 64, dtype=torch.int32, device=x.device)
+starts = torch.arange(4, dtype=torch.int32, device=x.device) * 64
+q, s = aiter.moe_swiglu_dynamic_quant_wrapper(x, smooth, counts, starts)
+dst, scales = torch.empty_like(q), torch.empty_like(s)
+aiter.moe_swiglu_dynamic_quant(x, smooth, counts, starts, dst, scales, 1.0)
+torch.testing.assert_close(dst, q)
+torch.testing.assert_close(scales, s)
 ```
 
-## 4.2 Softmax
+### 4.4 Softmax
 
-Softmax 是沿指定维度将输入归一化为概率分布的激活函数。
+#### 功能描述
 
-`aiter.softmax(input, dim=-1, *, out=None)` 对二维连续 `[B,D]` 张量逐行归一化，
-返回同 shape、dtype、device 的概率矩阵。支持 FP16/BF16/FP32、`1 <= D <= 524288`；
-内部使用 FP32 计算，支持预分配输出和非零 storage offset。
-`aiter.softmax_out(out, input, dim=-1)` 写入输出并返回 `None`。
+沿二维输入的最后一维计算归一化概率。需要截断采样时，可把结果交给[采样接口](#sampling)。
 
-该接口仅支持前向；输出不得与输入重叠。完整合同、示例及两架构验证和性能见
-[Softmax 算子说明](docs/softmax.md)。
+#### 参数说明
 
-# 5. TopK
+| 参数 | 类型或默认值 | 说明 |
+|---|---|---|
+| `input` | 连续 FP16、BF16 或 FP32，`[B, D]` | `1 ≤ D ≤ 524288`，以 FP32 做中间计算，仅支持前向 |
+| `dim` | `int`，默认 `-1` | 可用 `-1` 或 `1` |
+| `out` | 与输入同形状、同类型的连续张量 | 不与输入重叠。`softmax` 接受可选关键字 `out` 并返回结果。`softmax_out` 的第一个参数为必传输出，返回 `None` |
 
-TopK 系列算子用于按元素值或评分选出指定数量的候选，并按接口返回候选值、索引或其他选择结果。本章按选择功能归类，收录基础 TopK 选择、与 softmax 等操作融合的选择，以及选择后的索引转换等相关算子；后续可在本章增加 `topk_plain`、`topk_softmax` 等接口的独立小节。
+#### 调用示例
 
-不同算子的选择维度、K 取值范围、输入类型、输出形式、排序规则及融合行为可能不同，具体约束以各小节为准。章节按算子功能组织，应用场景与模型相关语义在对应算子的功能描述中说明。
+```python
+import torch
+import aiter
 
-## 5.1 fast\_topk\_v2
+x = torch.randn(2, 256, dtype=torch.float32, device="cuda")
+p = aiter.softmax(x, dim=-1)
+buf = torch.empty_like(x)
+aiter.softmax_out(buf, x, dim=-1)
+torch.testing.assert_close(buf, p)
+torch.testing.assert_close(p.sum(dim=1), torch.ones(2, device=x.device))
+```
 
-### 功能描述
+<a id="topk"></a>
 
-对第 r 行的 `[start_r,start_r+lengths[r])` 区间执行 TopK，返回相对该有效区间的局部位置 j。若需要访问 score，对应列为 `start_r+j`。`row_starts=None` 时 start 为 0；短行直接返回全部有效位置。
+## 5. TopK 与索引
 
-本接口固定 K=2048，返回新分配的 int32 `[Q,2048]`。输出不保证排序，同分允许不同合法选择；有效长度不足 K 时其余位置填 `-1`。`row_starts` 不会加到返回索引中。
+| 任务 | 调用入口 | 得到的索引 |
+|---|---|---|
+| 取最大或最小的 K 个值，复用缓冲 | `topk_plain` | 全行模式下为原始列号，同时写回分数 |
+| 为各行指定不同区间 | `topk_per_row_prefill`、`topk_per_row_decode` | 相对于每行有效区间的局部位置 |
+| 根据组分数选择整组 token | `kpool_topk` | 展开后的 token 位置，支持附加地址映射 |
+| 选择候选并转换为缓存地址 | `fast_topk_v2` 和两种 `fast_topk_transform` 接口 | 分别为局部索引、页表映射结果或拼接位置 |
 
-### 参数说明
+如需按门控分数选择 MoE 专家，请参阅 [MoE 路由](#moe)。本章示例按索引集合核对结果，不依赖返回顺序。
+
+### 5.1 通用选择 topk_plain
+
+#### 功能描述
+
+对二维张量的每一行选择 K 个元素。`largest=True` 选择较大的值，`False` 选择较小的值。
+
+#### 参数说明
+
+| 参数 | 类型或形状 | 说明 |
+|---|---|---|
+| `x` | FP16、BF16 或 FP32，`[B, N]` | 示例使用行优先的连续输入 |
+| `topk_ids`、`topk_out` | int32 和输入类型，各 `[B, K]` | 先传索引缓冲，再传值缓冲。函数写入两者，返回 `None` |
+| `topk`、`largest` | `int`、`bool` | K 不超过行内有效元素数 |
+| `rowStarts`、`rowEnds` | int32，各 `[B]` | 每行的起点和不含末端的终点。整行选择时显式传两个空 int32 张量 |
+| `stride0`、`stride1` | `int`，默认 `-1`、`1` | 行和列的元素步长。默认行步长取 N |
+
+#### 调用示例
+
+```python
+import torch
+from aiter.ops.topk_plain import topk_plain
+
+x = torch.arange(4096, dtype=torch.float32, device="cuda").repeat(2, 1)
+ids = torch.empty(2, 64, dtype=torch.int32, device=x.device)
+values = torch.empty(2, 64, dtype=x.dtype, device=x.device)
+empty = torch.empty(0, dtype=torch.int32, device=x.device)
+topk_plain(x, ids, values, 64, True, empty, empty, -1, 1)
+torch.testing.assert_close(values, x.gather(1, ids.long()))
+torch.testing.assert_close(values.sort().values, x[:, -64:])
+```
+
+### 5.2 逐行 TopK 的预填充与解码
+
+#### 功能描述
+
+两个入口都选最大的 2048 个位置。预填充时每行指定自己的区间，解码时按请求长度展开多行。仅取索引时，长度不足 2048 的行用 `-1` 补齐，访问原张量前应过滤这些位置。
+
+#### 参数说明
+
+| 参数 | 类型或形状 | 说明 |
+|---|---|---|
+| `logits` | FP32，`[R, N]` | R 行分数。需要返回值时使用列连续的输入 |
+| `row_starts`、`row_ends` | int32，各 `[R]` | 预填充选择 `[start, end)`，有效索引加上 `start` 才是原列号 |
+| `return_values` | `bool`，默认 `False` | 预填充返回 `(indices, values)`，未请求分数时 `values` 为 `None` |
+| `next_n`、`seq_lens` | 正整数、int32 `[B]` | 解码时 `R=B*next_n`。每个请求从长度 `L-next_n+1` 到 `L` 依次选择，均从第 0 列开始 |
+| 返回结果 | int32 `[R, 2048]` | 解码直接返回索引。预填充可选的分数为同形状 FP32 |
+
+#### 调用示例
+
+```python
+import torch
+from aiter.ops.topk_per_row import topk_per_row_prefill, topk_per_row_decode
+
+x = torch.arange(4096, dtype=torch.float32, device="cuda").repeat(2, 1)
+starts = torch.tensor([0, 256], dtype=torch.int32, device=x.device)
+ends = torch.tensor([3072, 4096], dtype=torch.int32, device=x.device)
+idx, vals = topk_per_row_prefill(x, starts, ends, return_values=True)
+torch.testing.assert_close(vals, x.gather(1, (idx + starts[:, None]).long()))
+
+# 同一个请求展开两行，有效长度分别为 4095 和 4096。
+lengths = torch.tensor([4096], dtype=torch.int32, device=x.device)
+ids = topk_per_row_decode(x, 2, lengths)
+assert ids.max(dim=1).values.tolist() == [4094, 4095]
+```
+
+### 5.3 整组选择 kpool_topk
+
+#### 功能描述
+
+输入每列是一个组的分数。先取 `topk / pool_size` 个组，再把每个组展开成连续的 token 位置。例如每组 16 个 token 时，组 2 对应位置 32 到 47。
+
+#### 参数说明
+
+| 参数 | 类型或形状 | 说明 |
+|---|---|---|
+| `score`、`lengths` | FP32 `[R, G]`、int32 `[R]` | 每行 G 个组分数，长度按组计 |
+| `pool_size`、`topk` | `int` | 组大小大于 1。所需 token 数能被组大小整除，商可为 64、128、160、192、224、256 或 512 |
+| `row_starts` | 可选 int32 `[R]` | 每行在组分数中的起点 |
+| `page_table`、`topk_indices_offset` | 可选 int32 二维表或逐行偏移 | 选择页表映射或拼接偏移中的一种。`page_table_row_index` 可指定每行对应的页表行号 |
+| `seq_lens` | 可选 int32 `[R]` | 以 token 为单位的长度。传入时为不满一组的尾部额外留出 `pool_size-1` 列 |
+| 返回值 | int32 张量 | 默认 `[R, topk]`。无效位置填 `-1` |
+
+#### 调用示例
+
+```python
+import torch
+import aiter
+
+score = torch.arange(256, dtype=torch.float32, device="cuda").view(1, 256)
+lengths = torch.tensor([256], dtype=torch.int32, device=score.device)
+ids = aiter.kpool_topk(score, lengths, pool_size=16, topk=2048)
+# 递增分数选中组 128 到 255，展开后覆盖 token 2048 到 4095。
+expected = torch.arange(2048, 4096, dtype=torch.int32, device=score.device)
+assert torch.equal(ids[0].sort().values, expected)
+```
+
+### 5.4 fast_topk_v2
+
+#### 功能描述
+
+5.4–5.6 节的三个接口用于推理，均分配新输出。分数矩阵的末维须连续，行步长可包含填充。长度、起始位置、前缀和及偏移量都使用同一设备上的连续 int32 张量。
+
+对第 r 行的 `[start_r,start_r+lengths[r])` 区间执行 TopK，返回相对该有效区间的局部位置 j。若需要访问 score，对应列为 `start_r+j`。`row_starts=None` 时 start 为 0，短行直接返回全部有效位置。
+
+本接口固定 K=2048，返回新分配的 int32 `[Q,2048]`。输出不保证排序，同分允许不同合法选择，有效长度不足 K 时其余位置填 `-1`。`row_starts` 不会加到返回索引中。
+
+#### 参数说明
 
 | 参数           | 类型/默认值                      | 说明                          |
 | ------------ | --------------------------- | --------------------------- |
 | `score`      | FP32 Tensor `[Q,W]`         | 候选分数，列连续                    |
 | `lengths`    | int32 Tensor `[Q]`          | 有效长度，须非负                    |
 | `topk`       | Python `int`                | 固定 2048                     |
-| `row_starts` | int32 Tensor `[Q]` 或 `None` | score 起点；须保证起点非负且起点加长度不超过 W |
-| 返回值          | int32 Tensor `[Q,2048]`     | 有效区间内的局部索引；无效槽位 -1          |
+| `row_starts` | int32 Tensor `[Q]` 或 `None` | score 起点，须保证起点非负且起点加长度不超过 W |
+| 返回值          | int32 Tensor `[Q,2048]`     | 有效区间内的局部索引，无效槽位 -1          |
 
-所有张量须在同一 GPU，lengths 和 row\_starts（若提供）为连续 int32；score 为 FP32，列步长为 1，允许非连续行步长。本接口用于推理，不提供反向计算或公开的 `out` 参数。
-
-### 调用示例
+#### 调用示例
 
 ```python
 import torch
@@ -1174,49 +1082,47 @@ score = torch.arange(4100, device="cuda", dtype=torch.float32).repeat(2, 1)
 lengths = torch.tensor([4096, 1024], device="cuda", dtype=torch.int32)
 row_starts = torch.tensor([3, 5], device="cuda", dtype=torch.int32)
 indices = fast_topk_v2(score, lengths, 2048, row_starts=row_starts)
-# indices 为 int32 [2,2048]，相对各行有效区间编号；第二行尾部填 -1。
+# indices 为 int32 [2,2048]，相对各行有效区间编号，第二行尾部填 -1。
 assert torch.equal(indices[0].sort().values,
                    torch.arange(2048, 4096, device="cuda", dtype=torch.int32))
 assert (indices[1, 1024:] == -1).all()
 ```
 
-## 5.2 fast\_topk\_transform\_fused
+### 5.5 fast_topk_transform_fused
 
-### 功能描述
+#### 功能描述
 
-面向稀疏注意力的分页 KV cache 候选选择，融合 TopK 选择与 page-size-1 页表映射。第 r 行属于请求 s，选中局部位置 j 后输出 `page_table_size_1[s,j]`。decode 每请求一个 Query，prefill 根据 `cu_seqlens_q` 关联多个 Query；接口不计算 logits，也不执行 KV gather。
+面向稀疏注意力的分页 KV cache 候选选择，融合 TopK 选择与 page-size-1 页表映射。第 r 行属于请求 s，选中局部位置 j 后输出 `page_table_size_1[s,j]`。decode 每请求一个 Query，prefill 根据 `cu_seqlens_q` 关联多个 Query，接口不计算 logits，也不执行 KV gather。
 
-本接口固定 K=2048，返回新分配的 int32 `[Q,2048]`。输出不保证排序，同分允许不同合法选择；有效长度不足 K 时其余位置填 `-1`。`row_starts` 只指定 score 的有效区间，不会加到查页表的局部位置中。
+本接口固定 K=2048，返回新分配的 int32 `[Q,2048]`。输出不保证排序，同分允许不同合法选择，有效长度不足 K 时其余位置填 `-1`。`row_starts` 只指定 score 的有效区间，不会加到查页表的局部位置中。
 
-### 参数说明
+#### 参数说明
 
 | 参数                  | 类型/默认值                      | 说明                                                            |
 | ------------------- | --------------------------- | ------------------------------------------------------------- |
 | `score`             | FP32 Tensor `[Q,W]`         | 候选分数，列连续                                                      |
 | `lengths`           | int32 Tensor `[Q]`          | 每行有效长度，须落在 score 有效区间和页表容量内                                   |
-| `page_table_size_1` | int32 Tensor `[S,C]`        | 局部 KV 位置到物理编号的页表，page size 必须为 1；列连续，C 覆盖所有有效 KV 位置，不是固定 2048 |
+| `page_table_size_1` | int32 Tensor `[S,C]`        | 局部 KV 位置到物理编号的页表，page size 必须为 1，列连续，C 覆盖所有有效 KV 位置，不是固定 2048 |
 | `cu_seqlens_q`      | int32 Tensor `[S+1]`        | Query 分组前缀和，0 开始、Q 结束、单调不减，S 不超过 Q                            |
 | `topk`              | Python `int`                | 固定 2048                                                       |
-| `row_starts`        | int32 Tensor `[Q]` 或 `None` | 仅影响 score 读取；查页表不加该起点                                         |
+| `row_starts`        | int32 Tensor `[Q]` 或 `None` | 仅影响 score 读取，查页表不加该起点                                         |
 | 返回值                 | int32 Tensor `[Q,2048]`     | 页表映射后的物理编号，填充为 -1                                             |
 
-所有张量须在同一 GPU，lengths、cu\_seqlens\_q 和 row\_starts（若提供）为连续 int32；score 为 FP32，score 与页表的列步长为 1，允许非连续行步长。本接口用于推理，不提供反向计算或公开的 `out` 参数。
+页表的末维也应连续，`cu_seqlens_q` 使用连续的 int32 张量。当 `row_starts=None` 且 S=Q 时使用 decode 快捷路径，必须保证每请求一个 Query、前缀和为 `[0,1,...,Q]`。所用页编号须有效、非负且不溢出 int32。
 
-当 `row_starts=None` 且 S=Q 时使用 decode 快捷路径，必须保证每请求一个 Query、前缀和为 `[0,1,...,Q]`。所用页编号须有效、非负且不溢出 int32。
-
-### 调用示例
+#### 调用示例
 
 ```python
 import torch
 from aiter.ops.topk_transform import fast_topk_transform_fused
 
-device = "cuda:0"
+device = "cuda"
 Q, N, K = 2, 4096, 2048
 score = torch.arange(N, device=device, dtype=torch.float32).repeat(Q, 1)
 lengths = torch.tensor([4096, 3000], device=device, dtype=torch.int32)
 # 一请求一个 Query，因此 S=Q，cu_seqlens_q=[0,1,...,Q]。
 cu_seqlens_q = torch.arange(Q + 1, device=device, dtype=torch.int32)
-# page_size=1；每个有效 KV 位置均有映射，表宽是 N，不是 K。
+# page_size=1，每个有效 KV 位置均有映射，表宽为 N。
 pages = torch.arange(N, device=device, dtype=torch.int32)[None, :] * 7
 pages = (pages + torch.tensor([[11], [40000]], device=device,
                              dtype=torch.int32)).contiguous()
@@ -1230,38 +1136,34 @@ for r in range(Q):
     assert torch.equal(indices[r].sort().values, pages[r, end-K:end])
 ```
 
-完整参数约束、prefill / Graph 示例与双架构性能数据见 [fast\_topk\_transform\_fused 算子说明与性能报告](docs/fast_topk_transform_fused.md)。
+### 5.6 fast_topk_transform_ragged_fused
 
-## 5.3 fast\_topk\_transform\_ragged\_fused
+#### 功能描述
 
-### 功能描述
+面向稀疏注意力的 ragged KV 候选选择，融合 TopK 选择与 ragged KV 拼接地址转换，适用于 prefill / extend。选中第 r 行局部位置 j 后返回 `topk_indices_offset[r]+j`。offset 是真实 KV 的拼接起点，独立于 score 的 row\_starts，同一序列的多个 Query 可以共用 offset。
 
-面向稀疏注意力的 ragged KV 候选选择，融合 TopK 选择与 ragged KV 拼接地址转换，适用于 prefill / extend。选中第 r 行局部位置 j 后返回 `topk_indices_offset[r]+j`。offset 是真实 KV 的拼接起点，独立于 score 的 row\_starts；同一序列的多个 Query 可以共用 offset。
+本接口固定 K=2048，返回新分配的 int32 `[Q,2048]`。输出不保证排序，同分允许不同合法选择，有效长度不足 K 时其余位置填 `-1`。`row_starts` 不会自动加到输出的 KV 全局索引中。
 
-本接口固定 K=2048，返回新分配的 int32 `[Q,2048]`。输出不保证排序，同分允许不同合法选择；有效长度不足 K 时其余位置填 `-1`。`row_starts` 不会自动加到输出的 KV 全局索引中。
-
-### 参数说明
+#### 参数说明
 
 | 参数                    | 类型/默认值                      | 说明                                     |
 | --------------------- | --------------------------- | -------------------------------------- |
 | `score`               | FP32 Tensor `[Q,W]`         | 候选分数，列连续                               |
 | `lengths`             | int32 Tensor `[Q]`          | 有效长度，须非负且落在 score 有效范围内                |
-| `topk_indices_offset` | int32 Tensor `[Q]`          | 每行的 ragged KV 全局起点；加局部索引后须为有效 int32 地址 |
+| `topk_indices_offset` | int32 Tensor `[Q]`          | 连续存放每行的 ragged KV 全局起点，加局部索引后须为有效 int32 地址 |
 | `topk`                | Python `int`                | 固定 2048                                |
-| `row_starts`          | int32 Tensor `[Q]` 或 `None` | score 起点，None 表示 0，包括长行；不会加到输出索引       |
-| 返回值                   | int32 Tensor `[Q,2048]`     | ragged KV 全局索引；填充为 -1                  |
+| `row_starts`          | int32 Tensor `[Q]` 或 `None` | score 起点，None 表示 0，包括长行，不会加到输出索引       |
+| 返回值                   | int32 Tensor `[Q,2048]`     | ragged KV 全局索引，填充为 -1                  |
 
-所有张量须在同一 GPU，lengths、topk\_indices\_offset 和 row\_starts（若提供）为连续 int32；score 为 FP32，列步长为 1，允许非连续行步长。本接口用于推理，不提供反向计算或公开的 `out` 参数。
-
-### 调用示例
+#### 调用示例
 
 ```python
 import torch
 from aiter.ops.topk_transform import fast_topk_transform_ragged_fused
 
-device = "cuda:0"  # HCU/ROCm 也使用 PyTorch 的 cuda 设备名
+device = "cuda"
 Q, W, K = 2, 8205, 2048
-# 用递增分数方便核对；实际模型传入已计算好的 FP32 logits。
+# 用递增分数方便核对，实际模型传入已计算好的 FP32 logits。
 score = torch.arange(W, device=device, dtype=torch.float32).repeat(Q, 1)
 lengths = torch.tensor([4096, 3000], device=device, dtype=torch.int32)
 row_starts = torch.tensor([3, 4106], device=device, dtype=torch.int32)
@@ -1281,170 +1183,274 @@ for r in range(Q):
     assert torch.equal(indices[r].sort().values, expected.to(torch.int32))
 ```
 
-完整接口契约、Graph 示例与双架构性能数据见 [fast\_topk\_transform\_ragged\_fused 算子说明与性能报告](docs/fast_topk_transform_ragged_fused.md)。首次调用可能触发 JIT，应在捕获和性能计时前预热。三个算子统一通过 `python -m pytest -q op_tests/ci_tests/test_topk_transform.py` 验证，不需要新增测试脚本。
+<a id="quant"></a>
 
-# 6. Quant
+## 6. 量化
 
-### 6.1.1 per\_token\_group\_quant\_fp8
+设连续输入 `x` 的形状为 `[M, K]`，每行对应一个 token。先根据下游算子需要的缩放因子（scale）形状选择量化粒度。输入、输出和 scale 放在同一张卡上。
 
-### 功能描述
+| 量化粒度 | 常用 scale 形状 | 入口 |
+|---|---|---|
+| 整个张量共用一个 scale | `[1]` | `dynamic_per_tensor_quant`、`static_per_tensor_quant` |
+| 每个 token 单独计算 | `[M, 1]` | `dynamic_per_token_scaled_quant`、`per_token_quant_hip`、`per_token_quant_int8` |
+| 每个 token 沿末维每 G 个元素一组 | `[M, K/G]` | `per_group_quant_hip`、`per_token_group_quant_fp8`、`per_1x32_f4_quant_hip` |
+| 按行块、列块分别量化 | 取决于输出布局 | `blockwise_scaled_cast_transpose` |
 
-per\_token\_group\_quant\_fp8 是一个 逐 token 分组 FP8 动态量化 kernel。它将输入的浮点张量按 group\_size 分组，在每组内计算absmax（最大绝对值），以此推导该组的 scale（缩放因子），然后将组内所有元素量化到 FP8 格式。
+### 6.1 整张量量化
 
-### 参数说明：
+#### 功能描述
 
-| 参数          | 类型/默认值         | 说明                                                                                                     |
-| ----------- | -------------- | ------------------------------------------------------------------------------------------------------ |
-| out         | `torch.Tensor` | 输出：量化后的 FP8 张量，shape 与 input 相同，dtype 为 float8\_e4m3fn 或 float8\_e5m2                                  |
-| input       | `torch.Tensor` | 输入：待量化的浮点张量，支持多种浮点类型（通过 VLLM\_DISPATCH\_FLOATING\_TYPES 分发）                                            |
-| scales      | `torch.Tensor` | 输出：每组的 scale 因子，shape 为 input.shape\[:-1] + (hidden\_size / group\_size,)，dtype 为 float32              |
-| group\_size | `int`          | 分组大小。必须满足：≥16、16 的倍数、2 的幂、≤16384，且 hidden\_size（最后一维）必须被 group\_size 整除                                |
-| eps         | `float`        | 最小值保护（默认 1e-5），防止全零组导致 scale=0，max\_val = max(absmax, eps)                                             |
-| use\_ue8m0  | `bool`         | scale 对齐模式。默认 False，使用原始浮点 scale；若 True，scale 被量化为 2 的幂次（exp2(ceil(log2(scale)))），便于用 UE8M0 格式表示 scale |
+当每次输入的幅值范围可能变化时，用 `aiter.dynamic_per_tensor_quant` 生成量化结果和 scale。已知合适的 scale 时可用 `aiter.static_per_tensor_quant` 复用它。以 INT8 为例，反量化时用 `out.float() * scale` 恢复近似值。
+
+#### 参数说明
+
+| 参数 | 类型或默认值 | 说明 |
+|---|---|---|
+| `out` | INT8 或 FP8 E4M3FN | 预分配，形状与输入一致。FP8 需要构建和设备支持对应格式。 |
+| `input` | FP16 或 BF16，`[..., K]` | 连续输入，`K > 0`。 |
+| `scale` | FP32，`[1]` | 动态接口写入此缓冲，静态接口读取调用方给出的正缩放因子。 |
+| 返回值 | `None` | 两个接口均将量化结果写入 `out`。 |
 
 #### 调用示例
 
-```Python
-aiter.per_token_group_quant_fp8(out_q, x, out_s, group_size, eps, use_ue8m0)
-return out_q, out_s
-```
-
-## 6.2 blockwise\_scaled\_cast\_transpose
-
-### 功能描述
-
-FP8/INT8 blockwise 量化数据准备算子：对连续输入 `[M, K]` 按 `1×128`（rowwise）/ `128×1`（columnwise）分块计算 amax → scale，将输入量化为 INT8 或 FP8（e4m3/e5m2），可选同时产出**转置输出**（columnwise GEMM\_READY 布局）与 **COMPACT 布局**（all-gather 就绪）。单次调用产出双布局双 scale，等价于 TransformerEngine 的 blockwise scaled cast + transpose 复合操作。
-
-由原实现（origin）移植至 aiter 并完成性能优化（编译器基座对齐 + gfx938 fp8 硬件 packed 转换），全集 event 几何平均 ≈0.94（优于 origin），36 数值组 + 异常契约 6/6 全部 atol=0 PASS。完整接口契约、实现要点与性能数据见 [blockwise\_scaled\_cast\_transpose 算子说明与性能报告](docs/blockwise_scaling_cast_transpose.md)。
-
-### 参数说明
-
-| 参数                       | 类型/默认值                                | 说明                                                                              |
-| ------------------------ | ------------------------------------- | ------------------------------------------------------------------------------- |
-| `input`                  | `torch.Tensor` `[M, K]`，连续            | 输入激活；dtype ∈ {fp32, fp16, bf16}                                                 |
-| `output`                 | `Optional[Tensor]` `[M, K]`           | 输出：rowwise 量化结果；`rowwise=True` 时必填；dtype ∈ {int8, float8\_e4m3fn, float8\_e5m2} |
-| `scale_inv`              | `Optional[Tensor]` `[M, ceil(K/128)]` | 输出：rowwise 反量化 scale（fp32）                                                      |
-| `output_t`               | `Optional[Tensor]` `[K, M]`           | 输出：columnwise 量化结果（GEMM\_READY 为转置布局）；`columnwise=True` 时必填                     |
-| `scale_inv_t`            | `Optional[Tensor]` `[ceil(M/128), K]` | 输出：columnwise 反量化 scale                                                         |
-| `block_len`              | `int`                                 | 量化块长，仅支持 128                                                                    |
-| `block_scaling_dim`      | `int`                                 | 量化维度，仅支持 1                                                                      |
-| `rowwise` / `columnwise` | `bool`                                | 是否计算 rowwise / columnwise 输出                                                    |
-| `epsilon`                | `float`                               | amax 下限保护（防全零块 scale=0）                                                         |
-| `pow2_scale`             | `bool`                                | scale 是否对齐到 2 的幂                                                                |
-| `all_gather_usage`       | `bool`                                | columnwise 输出布局：`True`=COMPACT（all-gather 就绪），`False`=GEMM\_READY               |
-| `out_dtype`              | `torch.dtype`                         | 量化输出类型：`torch.int8` / `torch.float8_e4m3fn` / `torch.float8_e5m2`               |
-| 返回值                      | `None`                                | 输出原地写入，无返回张量                                                                    |
-
-### 调用示例
-
-```Python
+```python
 import torch
 import aiter
 
-M, K = 4096, 4096
+x = torch.randn(8, 1024, dtype=torch.float16, device="cuda")
+q = torch.empty_like(x, dtype=torch.int8)
+scale = torch.empty(1, dtype=torch.float32, device=x.device)
+aiter.dynamic_per_tensor_quant(q, x, scale)
+
+q_fixed = torch.empty_like(q)
+aiter.static_per_tensor_quant(q_fixed, x, scale)
+assert scale.item() > 0
+torch.testing.assert_close(q_fixed, q)
+```
+
+### 6.2 逐 token 量化
+
+#### 功能描述
+
+同一批中每行的数值范围不同时，逐行量化可以避免一行的极大值决定其他行的精度。`aiter.dynamic_per_token_scaled_quant` 适合复用缓冲区。`aiter.per_token_quant_hip` 自动分配结果。MoE 中需要按专家掩码筛选 token 时，可以使用 `aiter.fused_moe_c` 模块的 `per_token_quant_int8`。
+
+#### 参数说明
+
+| 参数 | 类型或默认值 | 说明 |
+|---|---|---|
+| `input` 或 `x` | FP16 或 BF16，`[M, K]` | 每行独立计算一个 scale。 |
+| `out`、`scales` | `[M, K]`、FP32 `[M, 1]` | 仅预分配接口需要。`out` 使用 INT8 或受支持的 FP8 E4M3FN。 |
+| `scale`、`quant_dtype` | `None`、`torch.int8` | `per_token_quant_hip` 使用动态缩放，保留 `scale=None`。通过 `quant_dtype` 选择输出类型。 |
+| `num_rows`、`num_rows_factor` | `None`、`1` | 前两个接口可用同设备的单元素 INT32 张量和正整数倍数限定有效行数。默认处理所有行。 |
+| `topk_ids`、`num_experts`、`expert_mask` | `None`、`0`、`None` | `per_token_quant_int8` 的可选关键字。按专家筛选时一起传入整数路由表 `[M, topk]`、专家总数和每个专家的 0/1 掩码。只读取命中启用专家的行。 |
+| 返回值 | `None` 或 `(q, scales)` | 预分配接口写入 `out`、`scales` 并返回 `None`。后两个入口返回量化数据与 FP32 缩放因子，`per_token_quant_int8` 固定输出 INT8。 |
+
+#### 调用示例
+
+```python
+import torch
+import aiter
+
+x = torch.randn(8, 1024, device="cuda", dtype=torch.bfloat16)
+q = torch.empty_like(x, dtype=torch.int8)
+s = torch.empty(8, 1, device=x.device, dtype=torch.float32)
+aiter.dynamic_per_token_scaled_quant(q, x, s)
+q_hip, s_hip = aiter.per_token_quant_hip(x, quant_dtype=torch.int8)
+
+for data, scale in [(q, s), (q_hip, s_hip)]:
+    assert data.dtype == torch.int8 and data.shape == x.shape
+    assert scale.shape == (8, 1) and (scale > 0).all()
+    assert ((data.float() * scale - x.float()).abs() <= scale + 1e-5).all()
+```
+
+下面单独调用 MoE 的逐行 INT8 量化入口。省略专家掩码时量化所有行。全 1 输入的每行缩放因子为 `1/127`，量化值为 127。
+
+```python
+import torch
+from aiter.fused_moe_c import per_token_quant_int8
+
+x = torch.ones((8192, 4096), device="cuda", dtype=torch.bfloat16)
+q, s = per_token_quant_int8(x)
+assert q.shape == x.shape and q.dtype == torch.int8 and s.shape == (8192, 1)
+assert (q == 127).all()
+torch.testing.assert_close(s, torch.full_like(s, 1 / 127))
+```
+
+### 6.3 逐 token 分组量化
+
+#### 功能描述
+
+每行再按连续的 `G` 个元素分组，每组独立计算缩放因子。例如 `K=1024`、`G=128` 时，每行产生 8 个 scale。`aiter.per_group_quant_hip` 自动分配输出。需要预分配 FP8 输出或控制极小值处理时可用 `aiter.per_token_group_quant_fp8`。使用打包的 MXFP4 数据时选 `aiter.per_1x32_f4_quant_hip`。
+
+#### 参数说明
+
+| 参数或入口 | 类型或默认值 | 说明 |
+|---|---|---|
+| `x` 或 `input` | FP16 或 BF16，`[M, K]` | `K` 须能被组长整除。`per_token_group_quant_fp8` 也接受 FP32 输入。 |
+| `per_group_quant_hip` | `group_size=128`，`quant_dtype=torch.int8` | 组长可取 32、64、128。输出可选 INT8 或 FP8 E4M3FN。保留 `scale=None` 自动计算 scale。 |
+| `transpose_scale`、`scale_type` | `False`、`torch.float32` | 上述接口默认按行存储 scale。E4M3FN 输出还可配合 `aiter.dtypes.fp8_e8m0`。下游有专门布局要求时才启用 scale 重排。 |
+| `per_token_group_quant_fp8` | `out`、`input`、`scales`、`group_size` | `out` 为 E4M3FN 或 E5M2，形状与输入一致。`scales` 为 FP32 `[M, K/G]`。组长为 16 至 16384 之间的 2 的幂。 |
+| `eps`、`use_ue8m0` | `1e-5`、`False` | 预分配 FP8 接口用正数 `eps` 限定每组绝对值最大值的下限。开启 `use_ue8m0` 后 scale 向上取到 2 的幂，仍写入 FP32 缓冲区。 |
+| `per_1x32_f4_quant_hip` | `quant_dtype=aiter.dtypes.fp4x2`，`shuffle=False` | 组长固定 32，两个 FP4 值共用一个字节。默认 scale 为 E8M0，`[M, K/32]`。`shuffle=True` 会重排 scale，行、列分别向上补齐到 256、8 的倍数。 |
+| 返回值 | `(q, scales)` 或 `None` | 两个自动分配接口返回二元组，`q` 的形状分别为 `[M, K]` 和 `[M, K/2]`。预分配 FP8 接口写回两个缓冲区，返回 `None`。 |
+
+#### 调用示例
+
+下面用相同的分组方式分别生成 INT8 和 FP8 数据。读取 scale 时，第 `i` 行第 `j` 个因子对应 `x[i, j*G:(j+1)*G]`。
+
+```python
+import torch
+import aiter
+
+M, K, G = 8, 1024, 128
 x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
-out_row = torch.empty(M, K, device="cuda", dtype=torch.float8_e4m3fn)
-scale_inv_row = torch.empty(M, K // 128, device="cuda", dtype=torch.float32)
-out_col = torch.empty(K, M, device="cuda", dtype=torch.float8_e4m3fn)
-scale_inv_col = torch.empty(K // 128, M, device="cuda", dtype=torch.float32)
-
-aiter.blockwise_scaled_cast_transpose(
-    x, out_row, scale_inv_row, out_col, scale_inv_col,
-    block_len=128, block_scaling_dim=1,
-    rowwise=True, columnwise=True,
-    epsilon=1e-10, pow2_scale=True,
-    all_gather_usage=False, out_dtype=torch.float8_e4m3fn,
-)
+q8, s8 = aiter.per_group_quant_hip(x, group_size=G, quant_dtype=torch.int8)
+qf = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+sf = torch.empty(M, K // G, device=x.device, dtype=torch.float32)
+aiter.per_token_group_quant_fp8(qf, x, sf, G, eps=1e-5, use_ue8m0=False)
+assert q8.shape == qf.shape == x.shape
+assert s8.shape == sf.shape == (M, K // G)
+amax = x.float().reshape(M, K // G, G).abs().amax(dim=-1)
+torch.testing.assert_close(s8, amax / 127.0)
+torch.testing.assert_close(sf, amax.clamp_min(1e-5) / 448.0)
 ```
 
-### 注意事项
+下例按 32 个元素一组生成打包 FP4，每行 256 个输入对应 128 字节数据和 8 字节 scale。
 
-1. 首次调用触发 `module_blockwise_scaling` JIT 编译，性能计时前应先预热；修改 csrc 后必须 `AITER_REBUILD=1` 显式重编。
-2. `output`/`scale_inv` 的有无必须与 `rowwise` 一致、`output_t`/`scale_inv_t` 与 `columnwise` 一致，`block_len` 仅支持 128；违反契约直接抛 `RuntimeError`（fail-fast，非静默回退）。
-3. 所有张量须在同一 HIP 设备且连续；边界 case（block\_len 非法、dtype 不一致、flag mismatch、非连续输入）由测试 exc 组覆盖。
-
-# 7. MQA
-
-## 7.1 mqa\_logits
-
-### 功能描述
-
-用于计算 Multi-Query Attention (MQA) 中的 logits（注意力分数矩阵）：
-
-1. Q × K^T：对每个 head 独立计算 Q 和 K 的点积（相当于 batched GEMV / GEMM）
-2. ReLU 激活：对点积结果应用 ReLU
-3. 加权求和：用 Weights 对各 head 结果加权累加
-4. Mask 处理：根据 KS/KE（cumulative sequence length start/end）对无效位置填充 -inf
-
-### 参数说明：
-
-| 参数            | 类型/默认值                | 说明                                 |
-| ------------- | --------------------- | ---------------------------------- |
-| Q             | `torch.Tensor`        | query 张量                           |
-| K             | `torch.Tensor`        | key/value 张量；MQA 中所有 head 共享同一个 K  |
-| Weights       | `torch.Tensor`        | 每个 query 对每个 head 的权重，用于 head 加权求和 |
-| KS            | `torch.Tensor`        | 每个 query 对应的 KV 区间起始位置（inclusive）  |
-| KE            | `torch.Tensor`        | 每个 query 对应的 KV 区间结束位置（exclusive）  |
-| q\_seq\_len   | `int`                 | query 序列长度                         |
-| kv\_seq\_len  | `int`                 | KV 序列长度                            |
-| num\_heads    | `int`                 | 注意力头数                              |
-| head\_dim     | `int`                 | 头维度                                |
-| KV\_scale     | `torch.Tensor 或 None` | 可选的 FP8 反量化缩放因子，每通道作用              |
-| clean\_logits | `bool`                | 默认 true，控制是否对 logits 做清理/清零操作      |
-| D\_out        | `torch.Tensor 或 None` | 可选的输出缓冲区；若传 None 则内部分配             |
-
-#### 调用示例
-
-```Python
-logits = mqa_logits(
-    Q, K, weights, KS, KE,
-    q_seq_len, kv_seq_len, num_heads, head_dim,
-)
-```
-
-## 7.2 paged\_mqa\_logits
-
-### 功能描述
-
-`aiter.paged_mqa_logits` 用于分页 KV cache 的 MQA 索引分数计算，所有 head 共享同一份 Key，适用于稀疏注意力的候选 token 评分阶段：
-
-1. 根据 `block_tables` 将逻辑候选位置映射到物理页，读取 FP8 Key 及对应的 FP32 反量化 scale。
-2. 对每个 Query、每个 head 计算 Q 与反量化 Key 的点积，并应用 ReLU。
-3. 使用 `weights` 对各 head 的结果加权求和，输出 FP32 分数矩阵 `[B*R, N]`；权重允许为负数，因此输出也可能为负数。
-4. 根据 `context_lens` 和 Query 位置执行因果屏蔽。请求 `b` 的第 `r` 个 Query 对应输出第 `b*R+r` 行，有效候选范围为 `0 <= n < context_lens[b]-R+r+1`；默认将其余位置填为 `-inf`。
-
-接口不执行 softmax、Value 聚合或 TopK 选择，也不隐式乘以 `1/sqrt(D)`。当前支持 gfx936/gfx938 的 `S=1/64` 页，以及 gfx946 的 `S=1` 页；gfx946 已完成 Perf Model 功能验证，尚无实卡性能结论。
-
-### 参数说明
-
-记 `B` 为请求数，`R` 为每个请求的 Query 数，`H` 为当前 rank 的索引 head 数，`D=128` 为 head 维度，`N=max_model_len` 为输出候选列数，`P` 为物理页数，`S` 为每页 Key 数，`T` 为每个请求的页表容量。
-
-| 参数              | 类型/默认值                          | 说明                                                                                                                  |
-| --------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `q`             | `torch.Tensor`                  | 连续的 `torch.float8_e4m3fn [B,R,H,128]` Query；要求 `B>0`、`B*R<=65535`、`R∈{1,2,4}`、`H∈{32,64}`。                          |
-| `kv_cache`      | `torch.Tensor`                  | 连续的 `torch.uint8 [P,S,1,132]`，存放 FP8 Key 和 FP32 scale；要求 `P>0`、`P*S*132<=2**31-1`。每页的实际打包布局见下文。                     |
-| `weights`       | `torch.Tensor`                  | 连续的 `torch.float32 [B*R,H]`，每个 Query 对各 head 的权重，允许正数、负数和零。                                                         |
-| `context_lens`  | `torch.Tensor`                  | 连续的 `torch.int32 [B]`，每个请求的有效长度；调用方保证 `R<=context_lens[b]<=min(N,T*S)`。                                             |
-| `block_tables`  | `torch.Tensor`                  | 连续的 `torch.int32 [B,T]`，逻辑页到物理页的映射；`0<T<2**31`，所有被使用的物理页编号必须位于 `[0,P)`。                                             |
-| `max_model_len` | Python `int`                    | 输出宽度 `N`；要求 `0<N<2**31`，不接受 `bool`。                                                                                 |
-| `out`           | `torch.Tensor 或 None`，默认 `None` | 可选的连续 FP32 输出缓冲区 `[B*R,N]`；为 `None` 时内部分配，传入时复用并返回该张量，不得与任一输入共享底层 storage。                                          |
-| `clean_logits`  | `bool`，默认 `True`                | 默认保证全部无效位置为 `-inf`，包括远端尾部；设为 `False` 时由调用方负责尾部初始化或屏蔽。                                                               |
-| `kernelId`      | `int 或 None`，默认 `None`          | 默认自动选择。gfx936 支持 ID6/7；gfx938 支持 ID0–3、6/7，其中 ID0–3 仅支持 `S=1`；ID7 仅用于 `H=32、R=1`。gfx946 支持 ID4/5，默认 ID4，且仅支持 `S=1`。 |
-| 返回值             | `torch.Tensor`                  | FP32 分数矩阵 `[B*R,N]`，与输入位于同一 GPU。                                                                                    |
-
-`out`、`clean_logits`、`kernelId` 为仅限关键字参数。所有输入及 `out` 必须位于同一 GPU、连续存储且不需要梯度；Q 和 KV cache 的起始地址至少 4 字节对齐。接口用于推理，不提供 autograd。
-
-KV cache 按整页打包：先存放 `S*128` 个 FP8 Key 字节，再存放 `S*4` 个 FP32 scale 字节，每个 Key 对应一个正的有限 scale。例如 `S=64` 时，每页前 8192 字节是 Key，后 256 字节是 scale，不能按每个 token 的 128+4 字节交错排列。接口不会在热路径把设备上的长度、页表和 scale 内容拷回 CPU 检查，调用方须保证这些数值有效。
-
-### 调用示例
-
-以下示例在 gfx936/gfx938 上构造 `S=64` 的独立物理页并调用公开接口；如在 gfx946 Perf Model 上验证，将 `S` 改为 1 后重新构造输入即可。
-
-```Python
+```python
 import torch
 import aiter
 
-device = "cuda:0"  # ROCm/HCU 环境同样使用 PyTorch 的 cuda 命名
+x = torch.ones(16, 256, device="cuda", dtype=torch.bfloat16)
+q, s = aiter.per_1x32_f4_quant_hip(x)
+assert q.shape == (16, 128) and s.shape == (16, 8)
+assert q.element_size() == s.element_size() == 1
+# 全 1 输入的缩放因子是 1/4，每个字节存放两个数值为 4 的 FP4 元素。
+assert (s.view(torch.uint8) == 125).all()
+assert (q.view(torch.uint8) == 0x66).all()
+```
+
+### 6.4 分块量化与转置 blockwise_scaled_cast_transpose
+
+#### 功能描述
+
+`aiter.blockwise_scaled_cast_transpose` 可以在一次调用中按行的 `1×128` 块和按列的 `128×1` 块分别量化。两组输出各有自己的反量化因子，列向数据可直接按转置顺序存放。只需要一个方向时，将另一个方向的两个缓冲区都传 `None`，并把对应开关设为 `False`。
+
+#### 参数说明
+
+设 `R=ceil(M/128)`、`C=ceil(K/128)`，`M4` 与 `K4` 为各自向上补齐到 4 的倍数后的长度。所有参数都需显式指定。
+
+| 参数 | 类型或取值 | 说明 |
+|---|---|---|
+| `input` | FP16、BF16 或 FP32，`[M, K]` | 连续输入。 |
+| `output`、`output_t` | 连续的单字节缓冲区 | 行向数据为 `[M, K]`。当 `all_gather_usage=False` 时，列向数据为 `[K, M]`，设为 `True` 时保持 `[M, K]`。 |
+| `scale_inv`、`scale_inv_t` | FP32 | `all_gather_usage=False` 时分别为 `[C, M4]`、`[R, K4]`。设为 `True` 时分别为 `[M, C]`、`[R, K]`。 |
+| `block_len`、`block_scaling_dim` | `128`、`1` | 固定块长与量化维度数。 |
+| `rowwise`、`columnwise` | `bool` | 分别启用行向、列向输出。 |
+| `epsilon`、`pow2_scale` | `float`、`bool` | 绝对值最大值的下限，以及是否将缩放因子限制为 2 的幂。 |
+| `all_gather_usage` | `bool` | 设为 `True` 时使用适合跨卡收集的紧凑布局。 |
+| `out_dtype` | `torch.dtype` | 指定单字节数据按 INT8、FP8 E4M3FN 或 FP8 E5M2 解释。 |
+| 返回值 | `None` | 写回所选方向的数据与反量化因子。 |
+
+#### 调用示例
+
+下例选择转置布局，输入为 128 行、256 列。按行量化时每行有两组，按列量化时每列只有一组。
+
+```python
+import torch
+import aiter
+
+M, K = 128, 256
+x = torch.randn(M, K, device="cuda", dtype=torch.bfloat16)
+row = torch.empty(M, K, device=x.device, dtype=torch.uint8)
+col = torch.empty(K, M, device=x.device, dtype=torch.uint8)
+sr = torch.empty(K // 128, M, device=x.device, dtype=torch.float32)
+sc = torch.empty(M // 128, K, device=x.device, dtype=torch.float32)
+aiter.blockwise_scaled_cast_transpose(
+    x, row, sr, col, sc, block_len=128, block_scaling_dim=1,
+    rowwise=True, columnwise=True, epsilon=1e-10, pow2_scale=False,
+    all_gather_usage=False, out_dtype=torch.int8,
+)
+row_values = row.view(torch.int8)
+col_values = col.view(torch.int8)
+assert row_values.shape == x.shape and col_values.shape == x.T.shape
+assert (sr > 0).all() and (sc > 0).all()
+```
+
+<a id="mqa"></a>
+
+## 7. MQA
+
+多个查询头共享一份 Key。这里的两个接口用于给候选位置打分，计算每个头的 Q、K 点积，经过 ReLU 后乘以该头的权重，最后跨头求和。需要挑选候选时，将结果交给 [TopK](#topk)。
+
+### 7.1 连续 Key 打分 mqa_logits
+
+#### 功能描述
+
+已按 token 顺序存放 K 时，给每个查询指定可见区间 `[KS[i], KE[i])`。默认将区间外的分数置为 `-inf`。
+
+#### 参数说明
+
+| 参数 | 类型或形状 | 说明 |
+|---|---|---|
+| `Q`、`K` | `[M, H, D]`、`[N, D]` | 连续且类型相同，示例使用 BF16。也可使用 FP16 或 FP8 E4M3FN |
+| `Weights` | FP32 `[M, H]` | 每个查询、每个头的权重 |
+| `KS`、`KE` | int32，各 `[M]` | 满足 `0 ≤ KS[i] ≤ KE[i] ≤ N` |
+| `q_seq_len`、`kv_seq_len` | `int` | 分别为查询数 M 和 Key 数 N |
+| `num_heads`、`head_dim` | `int` | H 取 1 到 128 之间的 2 的幂，D 为 128 |
+| `KV_scale` | 可选 FP32 `[N]` | FP8 路径使用每个 Key 的反量化因子 |
+| `clean_logits`、`D_out` | 默认 `True`、`None` | 保持默认可自动分配、清理无效位置。某些路径要求预分配的行列容量均向上对齐到 128 |
+| 返回值 | FP32 `[M, N]` | 每行是一个查询的候选分数 |
+
+#### 调用示例
+
+令所有元素为 1，每个头的权重为 `1/H`。各头的点积都是 128，取加权平均后仍为 128。
+
+```python
+import torch
+from aiter.ops.mqa_logits import mqa_logits
+
+M, N, H, D = 16, 256, 32, 128
+q = torch.ones(M, H, D, dtype=torch.bfloat16, device="cuda")
+k = torch.ones(N, D, dtype=q.dtype, device=q.device)
+w = torch.full((M, H), 1 / H, dtype=torch.float32, device=q.device)
+ks = torch.zeros(M, dtype=torch.int32, device=q.device)
+ke = torch.full_like(ks, N)
+scores = mqa_logits(q, k, w, ks, ke, M, N, H, D, None, True, None)
+torch.testing.assert_close(scores, torch.full_like(scores, 128.0))
+```
+
+### 7.2 分页 Key 打分 paged_mqa_logits
+
+#### 功能描述
+
+`aiter.paged_mqa_logits` 从 `block_tables` 找到物理页，读出每个 Key 及其反量化因子，按因果关系屏蔽无效位置。请求 `b` 中第 `r` 个查询对应第 `b*R+r` 行，可见的列满足 `0 ≤ n < context_lens[b]-R+r+1`。该接口只输出分数，不做 Softmax、Value 聚合或隐式缩放。
+
+#### 参数说明
+
+B 是请求数，R 是每个请求的查询数，P 是物理页数，S 是每页 Key 数，T 是页表容量。输入和输出放在同一设备，采用连续布局。
+
+| 参数 | 类型或形状 | 说明 |
+|---|---|---|
+| `q` | FP8 E4M3FN `[B, R, H, 128]` | `R` 为 1、2 或 4，`H` 为 32 或 64，`1 ≤ B*R ≤ 65535` |
+| `kv_cache` | uint8 `[P, S, 1, 132]` | 每页先存 `S*128` 个 Key 字节，再存 `S*4` 个 FP32 缩放因子字节。S 可为 1 或 64 |
+| `weights` | FP32 `[B*R, H]` | 行顺序与返回值相同，权重可以为负 |
+| `context_lens` | int32 `[B]` | 每请求有效长度应在 `[R, min(N, T*S)]` 内 |
+| `block_tables` | int32 `[B, T]` | 所使用的物理页号在 `[0, P)` 内 |
+| `max_model_len` | 正整数 N | 分数矩阵的列数 |
+| `out` | 可选 FP32 `[B*R, N]` | 关键字参数。提供时写入并返回该张量，不能与输入共用存储 |
+| `clean_logits`、`kernelId` | 默认 `True`、`None` | 关键字参数。默认将无效列填为 `-inf` 并自动选用实现。关闭清理时由调用者屏蔽无效列 |
+| 返回值 | FP32 `[B*R, N]` | 每个查询对应一行 |
+
+#### 调用示例
+
+每页存 64 个 Key，前 8192 字节存 Key，后 256 字节存 64 个正的 FP32 缩放因子。第二个请求的有效长度比输出宽度少 13，检查其末尾 13 列是否被屏蔽。
+
+```python
+import torch
+import aiter
+
+device = "cuda"
 B, R, H, D = 2, 1, 32, 128
 S, N = 64, 256
 T = (N + S - 1) // S
@@ -1472,218 +1478,603 @@ logits = aiter.paged_mqa_logits(
     q, kv_cache, weights, context_lens, block_tables, N,
     clean_logits=True, kernelId=None,
 )
-# logits 为 FP32 [2, 256]；第二个请求的最后 13 列为 -inf。
+assert logits.shape == (2, 256) and logits.dtype == torch.float32
+assert torch.isneginf(logits[1, -13:]).all()
+assert torch.isfinite(logits[1, :-13]).all()
 
-# 可选：复用输出缓冲区。
+# 也可以复用输出缓冲区。
 out = torch.empty(B * R, N, device=device, dtype=torch.float32)
 aiter.paged_mqa_logits(
     q, kv_cache, weights, context_lens, block_tables, N, out=out,
 )
+torch.testing.assert_close(out, logits)
 ```
 
-首次调用可能触发 JIT 编译，进行 Graph 捕获或性能计时前应先预热。完整接口说明、Graph 示例及 gfx936/gfx938 典型 shape 性能数据见 [paged\_mqa\_logits 算子说明与性能报告](docs/paged_mqa_logits.md)。
+<a id="fla"></a>
 
-# 8. FLA
+## 8. FLA 与 GDN
 
-FLA（Flash Linear Attention）相关算子面向 vLLM / SGLang 前端的 gated delta-rule 推理路径。当前 HIP 实现对外提供 `chunk_gated_delta_rule_fwd` 系列接口，参数名与 Triton 参考实现对齐，便于一行替换调用。
+Gated DeltaNet（GDN）在每个请求的状态矩阵中保存历史信息。预填充时，FLA（Flash Linear Attention）按块递推状态，再计算各 token 的输出。解码时，只更新本次请求对应的状态槽位。
 
-## 8.1 chunk\_gated\_delta\_rule\_fwd 算子介绍
+| 输入和任务 | 选择 |
+|---|---|
+| 已有预处理后的 `k, w, u`，需要块状态和校正后的值 | 8.1 的 vLLM 或 SGLang 分块前向 |
+| 已有块状态 `h` 和校正值 `v_new`，需要各 token 的输出 | 8.1 的 `chunk_fwd_o_vllm_hip_blockdim64` |
+| 解码时 Q、K、V 已按行拼接，每个请求一个 token | 8.2 的打包解码 |
+| Q、K、V 分开存储，需要融合门控和状态更新 | 8.3 的 vLLM 或 SGLang 递推更新 |
 
-`chunk_gated_delta_rule_fwd` 是 FLA Triton `chunk_gated_delta_rule_fwd_h` 的 HIP 实现，按 chunk 递推 gated delta-rule 隐状态，并可选写出 `v_new` 与 `final_state`。
+下文用 `B` 表示批大小，`T` 表示序列长度，`Hg` 表示 Q/K 头数，`H` 表示 V 头数，`H` 是 `Hg` 的整数倍。`K` 和 `V` 分别表示键和值的头维度。`S` 是状态池容量，写入同一状态池的并发请求应使用不同的有效槽位。
 
-公开 Python API：
-
-- `aiter.chunk_gated_delta_rule_fwd_vllm_hip_blockdim64`：对齐 vLLM Triton API，返回 `(h, v_new, final_state)`
-- `aiter.chunk_gated_delta_rule_fwd_sglang_hip_blockdim64`：对齐 SGLang Triton API，原地更新 `initial_state`，返回 `(h, v_new)`
-- 兼容别名：`aiter.chunk_gated_delta_rule_fwd`、`aiter.chunk_gated_delta_rule_fwd_sglang`
-
-JIT 模块为 `module_cpp_api`（见 `aiter/jit/optCompilerConfig.json`）。当前支持的 shape 特化：`headDimK == 128`、`headDimV == 128`、`chunk_size == 64`、`transpose_state_layout=True`。元素类型为 fp16/bf16，状态以 fp32 累加；gate 张量 `g` / `gk` 必须为 fp32。
-
-### 8.1.1 chunk\_gated\_delta\_rule\_fwd\_vllm\_hip\_blockdim64
+### 8.1 分块前向与输出计算
 
 #### 功能描述
 
-- **算子功能：** 执行 vLLM 风格的 chunk gated delta-rule 前向，写出 chunk 级隐状态 `h`，并按需返回 `v_new` 与 `final_state`。
-- **对应 Triton：** `aiter.ops.triton.fla.vllm.chunk_delta_h.chunk_gated_delta_rule_fwd_h`
-- **兼容别名：** `aiter.chunk_gated_delta_rule_fwd`
+`aiter.chunk_gated_delta_rule_fwd_vllm_hip_blockdim64` 和 `aiter.chunk_gated_delta_rule_fwd_sglang_hip_blockdim64` 按每块 64 个 token 递推，保存每块开始时的状态 `h`，并可返回校正值 `v_new`。两者的兼容名称分别是 `aiter.chunk_gated_delta_rule_fwd` 和 `aiter.chunk_gated_delta_rule_fwd_sglang`。
+
+vLLM 接口单独返回最终状态，SGLang 接口直接更新状态池。后续计算中，将 `v_new` 作为 `aiter.chunk_fwd_o_vllm_hip_blockdim64` 的 `v` 参数，与 `q, k, h` 一起传入。
 
 #### 参数说明
 
-| 参数                       | 类型/默认值                                              | 说明                                                                                                                                               |
-| ------------------------ | --------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `k`                      | `torch.Tensor`                                      | Key，shape 为 `(B, T, Hg, K)`；varlen 时为 packed `(total_k, Hg, K)`。dtype 为 fp16/bf16，最后一维连续。                                                        |
-| `w`                      | `torch.Tensor`                                      | 权重相关输入，shape 为 `(B, T, H, K)` 或 packed `(total_k, H, K)`，dtype 与 `k` 相同。                                                                         |
-| `u`                      | `torch.Tensor`                                      | Value 侧输入，shape 为 `(B, T, H, V)` 或 packed `(total_k, H, V)`，dtype 与 `k` 相同。                                                                      |
-| `g`                      | `Optional[Tensor] = None`                           | 可选 gate，shape 为 `(B, T, H)` 或 `(total_k, H)`，**必须为 fp32**。                                                                                       |
-| `gk`                     | `Optional[Tensor] = None`                           | 可选 key-wise gate，shape 为 `(B, T, H, K)` 或 `(total_k, H, K)`，**必须为 fp32**。                                                                        |
-| `initial_state`          | `Optional[Tensor] = None`                           | 初始状态，shape 为 `(N, H, K, V)` 或 `(N, H, V, K)`（由 `transpose_state_layout` 决定）。                                                                     |
-| `initial_state_indices`  | `Optional[Tensor] = None`                           | 初始状态索引，shape 为 `(N,)`，dtype 为 `int32`，需连续。                                                                                                       |
-| `output_final_state`     | `bool = True`                                       | 是否输出 `final_state`；为 `False` 时对应返回项为 `None`。                                                                                                     |
-| `chunk_size`             | `int = 64`                                          | chunk 大小；当前仅支持 `64`。                                                                                                                             |
-| `save_new_value`         | `bool = True`                                       | 是否写出 `v_new`；为 `False` 时对应返回项为 `None`。                                                                                                           |
-| `cu_seqlens`             | `Optional[Tensor] = None`                           | varlen 累积序列长度，shape 为 `(B+1,)`；dtype 必须为 `int32` 或 `int64`（HIP 的 `IndexT` 仅由此决定）。                                                                |
-| `chunk_indices`          | `Optional[Tensor] = None`                           | varlen meta，shape 为 `(NT, 2)`；dtype 必须为 `int32` 或 `int64`，**不必与** **`cu_seqlens`** **一致**。HIP 仅用 `size(0)` 取 NT（host 侧），kernel 不读其元素。建议上层预计算并缓存。 |
-| `chunk_offsets`          | `Optional[Tensor] = None`                           | varlen meta，exclusive cumsum；dtype **必须为** **`int64`**（`torch.int64` / `at::kLong`，不允许 int32）。varlen 场景必填；缺省或空时 wrapper 会补齐。                     |
-| `use_exp2`               | `bool = False`                                      | 是否使用 `exp2` 形式的指数计算。                                                                                                                             |
-| `transpose_state_layout` | `bool = True`                                       | 状态布局是否转置；当前仅支持 `True`。                                                                                                                           |
-| 返回值                      | `Tuple[Tensor, Optional[Tensor], Optional[Tensor]]` | `(h, v_new, final_state)`；当 `save_new_value=False` 或 `output_final_state=False` 时对应项为 `None`。                                                    |
+以下按等长输入说明。每条序列有 `C = ceil(T / 64)` 个块，`K = V = 128`。输入放在同一设备上，最后一维连续。
+
+| 参数 | 类型与默认值 | 说明 |
+|---|---|---|
+| `k, w, u` | 同为 FP16 或 BF16 | `k [B,T,Hg,K]`，`w [B,T,H,K]`，`u [B,T,H,V]`。`w, u` 为前序计算准备的中间量。 |
+| `g, gk` | 可选 FP32，默认 `None` | 分别为逐头门控 `[B,T,H]` 和逐键通道门控 `[B,T,H,K]`。 |
+| `initial_state` | `[S,H,V,K]` | vLLM 可省略，提供时用 FP32。SGLang 必填，支持 FP32 或 BF16。状态池内部的 `[H,V,K]` 连续。 |
+| `initial_state_indices` | 连续 INT32 `[B]` | 每个请求对应的状态行号。SGLang 必填，`-1` 表示从零状态开始且跳过写回。 |
+| `chunk_size, transpose_state_layout` | `64, True` | 按 `[V,K]` 顺序保存每个头的状态。 |
+| `save_new_value, output_final_state` | 均默认 `True` | 前者控制 `v_new`。后者控制 vLLM 的最终状态返回，SGLang 即使传 `False` 也会更新有效槽位。 |
+| `use_exp2` | `bool = False` | 使用自然指数门控时保留默认值。SGLang 分块接口使用 `False`。 |
+| vLLM 返回值 | `(h, v_new, final_state)` | `h [B,C,H,V,K]` 与 `k` 同类型，`v_new` 与 `u` 同形同类型，`final_state` 为 FP32 状态张量。关闭相应输出时该项为 `None`。 |
+| SGLang 返回值 | `(h, v_new)` | 最终状态直接写到 `initial_state` 指定的槽位。 |
+| 输出计算的 `q, k, v, h` | 同为 FP16 或 BF16 | `q, k` 均为 `[B,T,Hg,K]`，`v` 为 `[B,T,H,V]`，`h` 为分块前向返回的块状态。 |
+| 输出计算的 `g, g_gamma, scale` | 默认均为 `None` | 可选 FP32 门控 `[B,T,H]`、逐头衰减参数 `[H]`。缩放系数默认 `K ** -0.5`。 |
+| 输出计算返回值 | Tensor | 与 `v` 同形同类型的逐 token 输出。 |
+
+变长批次可把 `N` 条请求沿 token 维拼成 `[1,T,...]`，此时 `T` 为总 token 数，状态索引长度为 `N`。`cu_seqlens` 是长度为 `N+1` 的连续 INT32 或 INT64 累计长度，首项为 0。设各请求的块数之和为 `NT`，则 `h` 的形状为 `[1,NT,H,V,K]`。分块前向可自动补齐 `chunk_indices`（INT32 或 INT64，`[NT,2]`）和 `chunk_offsets`（INT64，各请求的块起点）。跨层复用时可预先生成并传入。输出计算只需相同的 `cu_seqlens` 和 `chunk_indices`。
 
 #### 调用示例
 
-```Python
-# 建议由上层框架预先准备并缓存 varlen meta：
-# from aiter.ops.triton.fla.vllm.chunk_delta_h import (
-#     prepare_chunk_indices, prepare_chunk_offsets,
-# )
-# chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
-# chunk_offsets = prepare_chunk_offsets(cu_seqlens, chunk_size)
-
-import aiter
-
-h, v_new, final_state = aiter.chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(
-    k, w, u, g=g, gk=gk,
-    initial_state=initial_state, initial_state_indices=initial_state_indices,
-    output_final_state=output_final_state, chunk_size=chunk_size,
-    save_new_value=save_new_value, cu_seqlens=cu_seqlens,
-    chunk_indices=chunk_indices,
-    chunk_offsets=chunk_offsets,
-    use_exp2=use_exp2,
-    transpose_state_layout=True,
-)
-# 兼容别名：aiter.chunk_gated_delta_rule_fwd(...) 等价
-```
-
-### 8.1.2 chunk\_gated\_delta\_rule\_fwd\_sglang\_hip\_blockdim64
-
-#### 功能描述
-
-- **算子功能：** 执行 SGLang 风格的 chunk gated delta-rule 前向；`initial_state` **原地更新**为最终状态，接口只返回 `(h, v_new)`。
-- **对应 Triton：** `aiter.ops.triton.fla.sglang.chunk_delta_h.chunk_gated_delta_rule_fwd_h`
-- **兼容别名：** `aiter.chunk_gated_delta_rule_fwd_sglang`
-- **强制要求：** 必须提供 `initial_state` 与 `int32` 的 `initial_state_indices`；`transpose_state_layout` 必须为 `True`。
-
-#### 参数说明
-
-| 参数                       | 类型/默认值                            | 说明                                                                             |
-| ------------------------ | --------------------------------- | ------------------------------------------------------------------------------ |
-| `k` / `w` / `u`          | `torch.Tensor`                    | 与 vLLM 接口相同；dtype 为 fp16/bf16。                                                 |
-| `g` / `gk`               | `Optional[Tensor] = None`         | 可选 gate，**必须为 fp32**。                                                          |
-| `initial_state`          | `Tensor`（必填）                      | 初始状态，shape 为 `(state_rows, H, V, K)`；算子原地写回最终状态。                               |
-| `initial_state_indices`  | `Tensor`（必填）                      | shape `(N,)`，dtype `int32`，需连续；HIP 不校验 `length==N` 或索引越界（与 SGLang 一致，由调用方保证）。  |
-| `output_final_state`     | `bool = True`                     | 保留与 Triton API 对齐的开关；状态通过原地写回 `initial_state` 体现。                              |
-| `chunk_size`             | `int = 64`                        | 当前仅支持 `64`。                                                                    |
-| `save_new_value`         | `bool = True`                     | 是否写出 `v_new`；为 `False` 时对应返回项为 `None`。                                         |
-| `cu_seqlens`             | `Optional[Tensor] = None`         | 同 vLLM：`(B+1,)`，dtype 为 `int32` 或 `int64`。                                     |
-| `chunk_indices`          | `Optional[Tensor] = None`         | 同 vLLM：`(NT, 2)`，dtype 为 `int32` 或 `int64`，可与 `cu_seqlens` 不一致；仅用于 host 侧取 NT。 |
-| `chunk_offsets`          | `Optional[Tensor] = None`         | 同 vLLM：exclusive cumsum，dtype **必须为** **`int64`**；varlen 必填，缺省时 wrapper 补齐。    |
-| `use_exp2`               | `bool = False`                    | 是否使用 `exp2` 形式的指数计算。                                                           |
-| `transpose_state_layout` | `bool = True`                     | 当前仅支持 `True`。                                                                  |
-| 返回值                      | `Tuple[Tensor, Optional[Tensor]]` | `(h, v_new)`；`final_state` 已原地写回 `initial_state`。                              |
-
-#### 调用示例
-
-```Python
-# 建议由上层框架预先准备并缓存 varlen meta：
-# from aiter.ops.triton.fla.sglang.chunk_delta_h import (
-#     prepare_chunk_indices, prepare_chunk_offsets,
-# )
-# chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
-# chunk_offsets = prepare_chunk_offsets(cu_seqlens, chunk_size)
-
-import aiter
-
-h, v_new = aiter.chunk_gated_delta_rule_fwd_sglang_hip_blockdim64(
-    k, w, u, g=g, gk=gk,
-    initial_state=state, initial_state_indices=initial_state_indices,
-    output_final_state=output_final_state, chunk_size=chunk_size,
-    save_new_value=save_new_value, cu_seqlens=cu_seqlens,
-    chunk_indices=chunk_indices,
-    chunk_offsets=chunk_offsets,
-    use_exp2=use_exp2,
-    transpose_state_layout=True,
-)
-# 兼容别名：aiter.chunk_gated_delta_rule_fwd_sglang(...) 等价
-```
-
-#### 注意事项
-
-1. **参数对齐：** 关键字参数名与 Triton API 一致；HIP wrapper 额外支持可选的 `chunk_offsets`，并默认 `transpose_state_layout=True`。
-2. **返回差异：** vLLM 返回 `(h, v_new, final_state)`；SGLang 原地更新 `initial_state`，只返回 `(h, v_new)`。
-3. **Varlen meta 类型约束：**
-   - `cu_seqlens`：`int32` 或 `int64`；HIP 仅据此分发 `IndexT`。
-   - `chunk_indices`：`int32` 或 `int64`，**允许与** **`cu_seqlens`** **dtype 不一致**；HIP 只读 `size(0)` 得到 NT，不读元素内容，也不按该 dtype 分发 kernel。
-   - `chunk_offsets`：**仅接受** **`int64`**；为 exclusive 整数 cumsum。传入 `int32` 会直接 `TORCH_CHECK` 失败。
-   - 优先由 vLLM/SGLang 等上层准备并跨层复用；若缺失或为空，HIP wrapper 会在当次调用内补齐（内部 helper，不对外导出）。
-4. **Kernel 路径：** launcher 在 BV16 / BV32 间自动选择；当估计 BV32 block 数 `ceil(V/32) * N * H` 达到阈值（48 blocks，即 `V=128` 时约 `N * H >= 12`）时走 BV32，否则回退 BV16。
-5. **测试与源码：** 详见 `csrc/fla/README.md`；可运行 `op_tests/test_chunk_gated_hip_vllm.py` 与 `op_tests/test_chunk_gated_hip_sglang.py` 做数值对照。
-
-# 9. KVCache
-
-**KVCache** 节点收录分页注意力推理中的 KV cache 元数据类算子：在一次 kernel launch 内完成长度换算、前缀和与页表 gather 等轻量元数据准备，避免多 kernel 串联的 launch 开销与中间缓冲。
-
-## 9.1 fused\_metadata 算子介绍
-
-### 功能描述
-
-面向分页注意力推理的 KV cache 元数据融合准备，单次 kernel launch 完成三步计算并可选生成 SWA（滑动窗口注意力）页表：
-
-```text
-cache_seqlens_int32[i] = seq_lens[i] + seq_len_delta
-cu_seqlens_k[0] = 0;  cu_seqlens_k[i+1] = Σ_{j<=i} cache_seqlens_int32[j]
-page_table[i, c] = req_to_token[req_pool_indices[i], c*page_size] >> log2(page_size)
-swa_page_table[i, c] = full_to_swa_mapping[req_to_token[req_pool_indices[i], c*page_size]] >> log2(page_size)   # 仅 use_swa=True
-```
-
-输出**原地写入**调用方缓冲，接口无返回值；前缀和在 int64 上累加后写回 int32。`page_table` / `swa_page_table` 覆盖每行全部 `max_seq_pages` 列（与各请求实际序列长度无关，有效页范围由调用方结合 `cache_seqlens_int32` 解释）。`page_size` 必须为 2 的幂，`page_size=1` 时为 token 级直拷；`B=0` 空批仅将 `cu_seqlens_k[0]` 置 0，不启动 kernel。接口用于推理，不提供反向计算；首次调用触发 `module_kvcache` 模块 JIT 编译。
-
-### 参数说明
-
-| 参数                    | 类型/默认值                                         | 说明                                                              |
-| --------------------- | ---------------------------------------------- | --------------------------------------------------------------- |
-| `seq_lens`            | int32/int64 Tensor `[B]`                       | 每请求 KV 长度；支持非零行步长                                               |
-| `req_to_token`        | int32 Tensor `[R, max_tokens]`                 | token 级映射表，第 r 行第 t 列为该请求第 t 个 token 的物理槽位；行/列步长任意              |
-| `req_pool_indices`    | int32/int64 Tensor `[B]`                       | 每请求在 `req_to_token` 中的行号，取值 `[0, R)`                            |
-| `cache_seqlens_int32` | int32 Tensor `[B]`，连续                          | 输出：`seq_lens + seq_len_delta`                                   |
-| `cu_seqlens_k`        | int32 Tensor `[B+1]`，连续                        | 输出：专属前缀和，首项 0、末项为总 token 数                                      |
-| `page_table`          | int32 Tensor `[B, P]`，连续                       | 输出：每请求页表，第 c 页取 `req_to_token[pool, c*ps] >> log2(ps)`，覆盖全部 P 列 |
-| `swa_page_table`      | 可选 int32 Tensor `[B, P]`，默认 `None`             | 输出：SWA 页表；`use_swa=True` 时必填                                    |
-| `full_to_swa_mapping` | 可选 int32/int64 Tensor `[max_tokens]`，默认 `None` | full→SWA 槽位映射；`use_swa=True` 时必填                                |
-| `B` / `max_seq_pages` | Python int，默认 0                                | 批内请求数 / 每请求最大页数 P，非负且不超 int32                                   |
-| `page_size`           | Python int，默认 1                                | 页大小，必须为正的 2 的幂                                                  |
-| `seq_len_delta`       | Python int，默认 0                                | 长度偏移，直接计入 `cache_seqlens_int32`                                 |
-| `use_swa`             | Python bool，默认 `False`                         | 是否同步生成 SWA 页表                                                   |
-| 返回值                   | `None`                                         | 输出原地写入，无返回张量                                                    |
-
-所有张量须在同一 GPU；输出必须为连续 int32；`seq_lens` / `req_pool_indices` / `full_to_swa_mapping` 接受 int32 或 int64（内部零拷贝分发）。接口完整校验 device / dtype / shape / contiguity 契约（违反抛 `RuntimeError`），但不校验 GPU 上的索引取值；调用方保证 `req_pool_indices` 落在 `[0, R)`、前缀总和不溢出 int32、`full_to_swa_mapping` 覆盖所引用槽位。
-
-### 调用示例
+用一个完整块对照两种状态管理方式。取单位向量作为每个 Q 和 K，所有值为 1，初始状态和 `w` 为零，缩放系数取 1。每个位置都与其自身和之前的 token 相乘，因此第一个位置的结果为 1，最后一个为 64。
 
 ```python
 import torch
-from aiter.ops.kvcache_metadata import fused_metadata_kernel_general
+import aiter
 
-device = "cuda:0"
-B, R, P, ps = 4, 8, 512, 16           # 请求数 / 池行数 / 每请求最大页数 / 页大小
-max_tokens = P * ps
-seq_lens = torch.tensor([8000, 4096, 16, 123], device=device, dtype=torch.int32)
-req_to_token = torch.arange(R * max_tokens, device=device,
-                            dtype=torch.int32).reshape(R, max_tokens)
-req_pool_indices = torch.arange(B, device=device, dtype=torch.int32)
-# 输出缓冲由调用方分配并保持存活；全部 int32 且连续。
-cache_seqlens_int32 = torch.empty(B, device=device, dtype=torch.int32)
-cu_seqlens_k = torch.empty(B + 1, device=device, dtype=torch.int32)
-page_table = torch.empty(B, P, device=device, dtype=torch.int32)
-with torch.inference_mode():
-    fused_metadata_kernel_general(
-        seq_lens, req_to_token, req_pool_indices,
-        cache_seqlens_int32, cu_seqlens_k, page_table,
-        B=B, max_seq_pages=P, page_size=ps,
-    )
-assert torch.equal(cu_seqlens_k, torch.tensor(
-    [0, 8000, 12096, 12112, 12235], device=device, dtype=torch.int32))
-# 第 i 行第 c 页 = req_to_token[req_pool_indices[i], c*ps] // ps；全部 P 列都会写入。
-row = req_to_token[req_pool_indices[0]]
-assert torch.equal(page_table[0], row[::ps] // ps)
+B, T, Hg, H, D = 1, 64, 2, 4, 128
+k = torch.zeros(B, T, Hg, D, device="cuda", dtype=torch.float16)
+k[..., 0] = 1
+q = k.clone()
+w = torch.zeros(B, T, H, D, device="cuda", dtype=k.dtype)
+u = torch.ones_like(w)
+g = torch.zeros(B, T, H, device="cuda", dtype=torch.float32)
+state = torch.zeros(B, H, D, D, device="cuda", dtype=torch.float32)
+slots = torch.arange(B, device="cuda", dtype=torch.int32)
+
+h, v_new, final = aiter.chunk_gated_delta_rule_fwd_vllm_hip_blockdim64(
+    k, w, u, g=g, initial_state=state, initial_state_indices=slots
+)
+pool = state.clone()
+hs, vs = aiter.chunk_gated_delta_rule_fwd_sglang_hip_blockdim64(
+    k, w, u, g=g, initial_state=pool, initial_state_indices=slots
+)
+assert h.shape == (B, 1, H, D, D)
+torch.testing.assert_close(hs, h)
+torch.testing.assert_close(vs, v_new)
+torch.testing.assert_close(pool, final)
+torch.testing.assert_close(pool[..., 0], torch.full_like(pool[..., 0], T))
+
+y = aiter.chunk_fwd_o_vllm_hip_blockdim64(q, k, v_new, h, g=g, scale=1.0)
+ref = torch.arange(1, T + 1, device="cuda", dtype=y.dtype).view(1, T, 1, 1)
+torch.testing.assert_close(y, ref.expand_as(u))
 ```
 
-实现采用同一算法的三个 tile 变体（2048/1024/256）在宿主侧按 workgroup 数路由，2D grid 并行 gather，分级前缀和扫描；无 gfx 特化分支，各支持架构通用。完整参数约束、SWA / Graph 说明与 AITER / 原实现 / Triton 三方性能对比见 [fused\_metadata 算子说明与性能报告](docs/fused_metadata.md)。
+### 8.2 打包解码 `aiter_fused_recurrent_gated_delta_rule_packed_decode`
+
+#### 功能描述
+
+每行输入依次存放一个请求的全部 Q、K、V 头。`aiter.aiter_fused_recurrent_gated_delta_rule_packed_decode` 在一次调用中读取拼接向量、计算门控、写入输出并更新指定状态行。
+
+#### 参数说明
+
+| 参数 | 类型与默认值 | 说明 |
+|---|---|---|
+| `mixed_qkv` | FP16、BF16 或 FP32 | `[B,2*Hg*K+H*V]`，每行按 Q、K、V 顺序拼接。 |
+| `a, b` | 浮点张量 `[B,H]` | 衰减门和更新门的输入。示例使用 FP32。 |
+| `A_log, dt_bias` | 浮点张量 `[H]` | 每个 V 头的对数衰减参数和时间偏置。 |
+| `scale, use_qk_l2norm_in_kernel` | `float`，`bool = False` | 显式传入 Q 的缩放系数。可在计算中对 Q、K 做 L2 归一化。 |
+| `initial_state` | FP16、BF16 或 FP32 `[S,H,V,K]` | 预分配的可写状态池，单个槽位内部连续。 |
+| `out` | 与 `mixed_qkv` 同类型 | 预分配连续输出 `[B,1,H,V]`。 |
+| `ssm_state_indices` | INT32 或 INT64 `[B]` | 每行对应的状态槽位。负索引使该行输出为零并跳过状态更新。 |
+| 返回值 | `(out, final_state)` | 两项分别复用传入的 `out` 和 `initial_state`。 |
+
+#### 调用示例
+
+两个请求分别使用状态池的第 2、0 行，第 1 行保持不变。初始状态为零，`b = 0` 令更新权重为 `sigmoid(0) = 0.5`。用相同的单位向量作为 Q 和 K 时，输出等于 V 的一半。
+
+```python
+import torch
+import aiter
+
+B, Hg, H, D = 2, 8, 16, 128
+q = torch.zeros(B, Hg, D, device="cuda", dtype=torch.bfloat16)
+q[..., 0] = 1
+v = torch.ones(B, H, D, device="cuda", dtype=q.dtype)
+v[1] *= 2
+mixed_qkv = torch.cat([q.flatten(1), q.flatten(1), v.flatten(1)], dim=1)
+a = torch.zeros(B, H, device="cuda", dtype=torch.float32)
+b = torch.zeros_like(a)
+A_log = torch.zeros(H, device="cuda", dtype=torch.float32)
+dt_bias = torch.zeros_like(A_log)
+pool = torch.zeros(3, H, D, D, device="cuda", dtype=torch.float32)
+out = torch.empty(B, 1, H, D, device="cuda", dtype=q.dtype)
+slots = torch.tensor([2, 0], device="cuda", dtype=torch.int32)
+
+y, final = aiter.aiter_fused_recurrent_gated_delta_rule_packed_decode(
+    mixed_qkv, a, b, A_log, dt_bias, 1.0, pool, out, slots
+)
+torch.testing.assert_close(y[:, 0], v * 0.5)
+torch.testing.assert_close(final[slots.long(), :, :, 0], v.float() * 0.5)
+assert y.data_ptr() == out.data_ptr() and final.data_ptr() == pool.data_ptr()
+assert torch.count_nonzero(pool[1]).item() == 0
+```
+
+### 8.3 分离 Q、K、V 的门控递推更新
+
+#### 功能描述
+
+`aiter.vllm_fused_sigmoid_gating_delta_rule_update` 和 `aiter.sglang_fused_sigmoid_gating_delta_rule_update` 对每条序列依次计算衰减与更新门，用当前 K、V 修正历史状态，再由 Q 得到输出。两种接口的门控参数顺序和状态返回方式不同，示例按名称传参。
+
+#### 参数说明
+
+以下说明常规 GDN 用法（`is_kda=False`）。有 `N` 个请求时，可用 `cu_seqlens` 将它们打包为一个批次。表中 `M` 为总 token 数。vLLM 的 `K` 可取 32、64、128、256 或 512，SGLang 的 `K` 取 1 至 128。
+
+| 参数 | 类型与默认值 | 说明 |
+|---|---|---|
+| `q, k, v` | 同为 FP16、BF16 或 FP32 | 等长时 Q/K 为 `[B,T,Hg,K]`，V 为 `[B,T,H,V]`。打包时采用 `[1,M,Hg,K]` 和 `[1,M,H,V]`。 |
+| `A_log, a, b, dt_bias` | `A_log` 为 FP32 `[H]` | `a, b` 为 `[M,H]`，`dt_bias` 为 `[H]`。vLLM 要求后三者与 Q 同类型。 |
+| `beta, threshold` 或 `softplus_beta, softplus_threshold` | 浮点数 | vLLM 默认取 `1.0, 20.0`。SGLang 用后一组参数名，需显式传入。 |
+| `scale, use_qk_l2norm_in_kernel` | `None, False` | 默认按 `K ** -0.5` 缩放 Q，可开启 Q/K 的 L2 归一化。 |
+| `cu_seqlens` | 可选 `[N+1]` | 从 0 开始的累计长度。vLLM 用 INT32，SGLang 也接受 INT64。 |
+| vLLM 的 `initial_state, ssm_state_indices` | FP32 `[S,H,V,K]`、INT32 | 传入状态池。单步解码按请求提供 `[N]` 槽位。推测解码使用二维槽位表和 `num_accepted_tokens`。 |
+| SGLang 的 `initial_state_source, initial_state_indices` | 状态池 `[S,H,V,K]`、INT32 或 INT64 `[N]` | 状态池可用 FP32、BF16 或 FP16。负槽位表示从零状态开始且不写回。 |
+| vLLM 返回值 | `(out, final_state)` | `out` 与 `v` 同形同类型。默认 `inplace_final_state=True`，返回的状态复用输入池。 |
+| SGLang 返回值 | `out` | 与 `v` 同形同类型。默认更新有效槽位，`disable_state_update=True` 时保留原状态。 |
+
+#### 调用示例
+
+两条长度均为 1 的请求打包为 `[1,2,...]`。两个接口分别使用独立的零状态池，以便比较一次更新后的结果。
+
+```python
+import torch
+import aiter
+
+M, Hg, H, D = 2, 8, 16, 128
+q = torch.zeros(1, M, Hg, D, device="cuda", dtype=torch.bfloat16)
+q[..., 0] = 1
+k = q.clone()
+v = torch.ones(1, M, H, D, device="cuda", dtype=q.dtype)
+v[:, 1] *= 2
+a = torch.zeros(M, H, device="cuda", dtype=q.dtype)
+b = torch.zeros_like(a)
+A_log = torch.zeros(H, device="cuda", dtype=torch.float32)
+dt_bias = torch.zeros(H, device="cuda", dtype=q.dtype)
+cu = torch.tensor([0, 1, 2], device="cuda", dtype=torch.int32)
+slots = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
+pool_v = torch.zeros(M, H, D, D, device="cuda", dtype=torch.float32)
+pool_s = pool_v.clone()
+
+yv, final = aiter.vllm_fused_sigmoid_gating_delta_rule_update(
+    A_log=A_log, a=a, b=b, dt_bias=dt_bias, q=q, k=k, v=v,
+    scale=1.0, initial_state=pool_v, inplace_final_state=True,
+    cu_seqlens=cu, ssm_state_indices=slots
+)
+ys = aiter.sglang_fused_sigmoid_gating_delta_rule_update(
+    A_log=A_log, a=a, dt_bias=dt_bias, softplus_beta=1.0,
+    softplus_threshold=20.0, q=q, k=k, v=v, b=b,
+    initial_state_source=pool_s, initial_state_indices=slots,
+    scale=1.0, cu_seqlens=cu
+)
+torch.testing.assert_close(yv, v * 0.5)
+torch.testing.assert_close(ys, yv)
+torch.testing.assert_close(pool_s, final)
+torch.testing.assert_close(pool_v[slots.long(), :, :, 0], v[0].float() * 0.5)
+```
+
+<a id="cache"></a>
+
+## 9. KV Cache
+
+KV Cache 保存历史 token 的 Key 和 Value，供后续注意力计算复用。**物理槽位号**定位单个 token，**物理页号**定位包含多个槽位的页。每页有 `P` 个槽位时，槽位 `s` 位于第 `s // P` 页的第 `s % P` 个位置。
+
+| 任务 | 选择 |
+|---|---|
+| 根据请求长度和物理槽位映射生成页表 | 9.1 `fused_metadata_kernel_general` |
+| 已有 K 和 V，按槽位写入分页缓存 | 9.2 `reshape_and_cache` |
+| 已有拼接的 QKV，希望一次完成 Q/K 归一化、位置编码和缓存写入 | 9.3 的 RoPE 或三维 MRoPE 融合接口 |
+
+### 9.1 `fused_metadata_kernel_general` 生成页表
+
+#### 功能描述
+
+`aiter.fused_metadata_kernel_general` 将请求长度加上统一偏移，计算累计长度，并从每个逻辑页首 token 的槽位号得到物理页号。启用滑动窗口注意力（SWA）时，还可按另一份槽位映射生成窗口页表。
+
+#### 参数说明
+
+用 `B` 表示请求数，`R` 表示请求池行数，`L` 表示每行的 token 容量，`C` 表示每个请求分配的页表列数。所有张量在同一设备上，输出均使用连续的 INT32 缓冲区。
+
+| 参数 | 类型与默认值 | 说明 |
+|---|---|---|
+| `seq_lens, req_pool_indices` | INT32 或 INT64 `[B]` | 请求的原始 KV 长度和在映射表中的行号，行号范围为 `[0,R)`。 |
+| `req_to_token` | INT32 `[R,L]` | 每个逻辑 token 对应的物理槽位。每行须覆盖全部页首位置，包括第 `(C-1)*P` 列。 |
+| `B, max_seq_pages` | 整数，默认均为 0 | 调用时显式传入请求数 `B` 和页表宽度 `C`。 |
+| `page_size, seq_len_delta` | 整数，默认 `1, 0` | 页大小 `P` 须为正的 2 的幂，长度偏移作用于每个请求。 |
+| `cache_seqlens_int32` | INT32 `[B]` | 写入各请求调整后的长度。 |
+| `cu_seqlens_k` | INT32 `[B+1]` | 写入以 0 开头的累计长度，末项是总 token 数。总和需在 INT32 范围内。 |
+| `page_table` | INT32 `[B,C]` | 输出。第 `i` 行第 `c` 列为 `req_to_token[req_pool_indices[i], c*P] // P`。 |
+| `use_swa` | `bool = False` | 启用时需提供下列两项。 |
+| `full_to_swa_mapping, swa_page_table` | 默认均为 `None` | 前者为覆盖所引用物理槽位的一维 INT32 或 INT64 映射。先映射槽位再除以 `P`，将结果写入后者 `[B,C]`。 |
+| 返回值 | `None` | 页表写满全部 `C` 列，读取时依据实际长度确定有效页数。`B=0` 时只将 `cu_seqlens_k[0]` 置零。 |
+
+#### 调用示例
+
+两个请求按与请求池相反的顺序排列。每页 16 个槽位，第一个请求使用物理页 2 和 3，第二个请求只需读取第一页。
+
+```python
+import torch
+import aiter
+
+device = "cuda"
+B, C, P = 2, 2, 16
+lengths = torch.tensor([19, 7], device=device, dtype=torch.int32)
+rows = torch.tensor([1, 0], device=device, dtype=torch.int32)
+mapping = torch.arange(B * C * P, device=device, dtype=torch.int32).view(B, C * P)
+adjusted = torch.empty_like(lengths)
+cu = torch.empty(B + 1, device=device, dtype=torch.int32)
+pages = torch.empty(B, C, device=device, dtype=torch.int32)
+
+aiter.fused_metadata_kernel_general(
+    lengths, mapping, rows, adjusted, cu, pages,
+    B=B, max_seq_pages=C, page_size=P, seq_len_delta=1
+)
+assert adjusted.tolist() == [20, 8]
+assert cu.tolist() == [0, 20, 28]
+assert pages.tolist() == [[2, 3], [0, 1]]
+```
+
+### 9.2 `reshape_and_cache` 写入分页缓存
+
+#### 功能描述
+
+`aiter.ops.cache.reshape_and_cache` 将按 token 排列的 K、V 写入 `slot_mapping` 指定的物理槽位。每个 token 的数据可以跨多个头，写入位置与输入行号无须相同。
+
+#### 参数说明
+
+设 `T` 为本次写入的 token 数，`H` 为 KV 头数，`D` 为头维度，`N` 为物理页数，`P` 为页大小。缓存按向量宽度 `x = 16 // key_cache.element_size()` 排列。`D` 须能被 `x` 整除，使用五维 V 布局时 `P` 也须能被 `x` 整除。
+
+| 参数 | 类型与默认值 | 说明 |
+|---|---|---|
+| `key, value` | FP16 或 BF16 `[T,H,D]` | 两者类型相同，每个 token 内的数据连续。 |
+| `key_cache` | `[N,H,D//x,P,x]` | K 输出缓冲，头维度按 `x` 拆分。 |
+| `value_cache, asm_layout` | Tensor，布尔值 | `False` 使用 `[N,H,D,P]`，`True` 使用 `[N,H,P//x,D,x]`。 |
+| `slot_mapping` | 连续 INT64 `[T]` | 非负值小于 `N*P`，指向互不冲突的槽位。负值跳过该 token。 |
+| `kv_cache_dtype, k_scale, v_scale` | 字符串和两个浮点数 | `"auto"` 按输入类型写入，两个缩放系数传 `1.0`。使用支持的 FP8 缓存时，分别提供 K 和 V 的量化尺度。 |
+| 返回值 | `None` | 原地写入两个缓存，未指定的槽位保持原值。 |
+
+#### 调用示例
+
+将两个 token 分别写到第 0 页的偏移 3 和第 1 页的偏移 1。读回时将 K 的最后一个向量维拼回头维度。
+
+```python
+import torch
+from aiter.ops.cache import reshape_and_cache
+
+T, H, D, N, P = 2, 1, 128, 2, 16
+key = torch.randn(T, H, D, device="cuda", dtype=torch.bfloat16)
+value = torch.randn_like(key)
+x = 16 // key.element_size()
+kc = torch.zeros(N, H, D // x, P, x, device=key.device, dtype=key.dtype)
+vc = torch.zeros(N, H, D, P, device=key.device, dtype=key.dtype)
+slots = torch.tensor([3, 17], device=key.device, dtype=torch.int64)
+
+reshape_and_cache(key, value, kc, vc, slots, "auto", 1.0, 1.0, False)
+for i, slot in enumerate([3, 17]):
+    page, offset = divmod(slot, P)
+    torch.testing.assert_close(kc[page, :, :, offset, :].reshape(H, D), key[i])
+    torch.testing.assert_close(vc[page, :, :, offset], value[i])
+```
+
+### 9.3 Q/K 归一化、旋转位置编码和缓存写入
+
+#### 功能描述
+
+两个接口从拼接的 QKV 中取出各头，对 Q 和 K 分别做 RMSNorm 和旋转位置编码，写出 Q，并按槽位缓存处理后的 K 和原始 V。需要压缩缓存时，可选用 FP8 缓冲并提供逐张量缩放系数。
+
+- `aiter.fused_qk_norm_rope_cache_pts_quant_shuffle` 用一维位置索引，适合普通文本序列。
+- `aiter.ops.fused_qk_norm_mrope_cache_quant.fused_qk_norm_mrope_3d_cache_pts_quant_shuffle` 从时间、高度、宽度三个位置维度分别取值，适合多模态输入。
+
+#### 参数说明
+
+`T` 为 token 数，`Hq, Hk, Hv` 为三组头数，`D` 为头维度。下表中的模型张量使用同一种 FP16 或 BF16 类型，输入和输出缓冲均连续。
+
+| 参数 | 类型与默认值 | 说明 |
+|---|---|---|
+| `qkv, qw, kw` | 模型张量 | `qkv [T,Hq+Hk+Hv,D]` 依次存放 Q、K、V。`qw, kw` 均为 `[D]`，分别用于 Q、K 的归一化。 |
+| `num_tokens, num_heads_q, num_heads_k, num_heads_v, head_size` | 整数 | 依次传入 `T,Hq,Hk,Hv,D`，其中 `D` 取 64、128 或 256。 |
+| `rotary_dim, cos_sin` | `int = 0`，模型张量 | 旋转宽度 `R` 默认等于 `D`。`cos_sin [最大位置数,R]` 的前半存 cos，后半存 sin。部分旋转只作用于前 `R` 个通道。 |
+| `positions` | INT64 | RoPE 取 `[T]`，三维 MRoPE 取 `[3,T]`。每个索引指向 `cos_sin` 的有效行。 |
+| `is_neox_style, eps` | 布尔值，浮点数 | `True` 将前后半段对应通道配对，`False` 将相邻通道配对。`eps` 用于 RMSNorm。 |
+| `mrope_section_, is_interleaved` | 三个整数的列表，布尔值 | 仅 MRoPE 需要。三个分段长度之和为 `R//2`，后者控制三路位置是否交错排列。 |
+| `q_out, slot_mapping` | 模型张量，INT64 | Q 输出 `[T,Hq,D]`。`slot_mapping [T]` 决定每行的 K/V 写入位置。 |
+| `k_cache, v_cache` | 同类型的两个缓冲区 | 可与输入同类型，或在支持 FP8 的环境使用 FP8。普通布局为 `[槽位数,Hk,D]` 和 `[槽位数,Hv,D]`。 |
+| `use_shuffle_layout, block_size, x` | 布尔值，两个整数 | 普通布局传 `False, 0, 0`。传 `True` 时，按 9.2 的五维 K、V 布局分配，分别使用 `Hk` 和 `Hv`，并传入页大小与向量宽度。 |
+| `per_tensor_k_scale, per_tensor_v_scale` | 各含一个值的 FP32 张量 | 可用 CPU 标量张量。同类型直接存储时传 1。转换为 FP8 时分别除以对应的正数尺度。 |
+| `k_out, v_out, return_kv` | 两个可选缓冲区，布尔值 | `True` 时还按输入行序写入 `[T,Hk,D]`、`[T,Hv,D]`，类型与缓存一致。只需缓存时传 `None, None, False`。 |
+| 返回值 | `None` | 读取预分配的 `q_out`、缓存及可选的 `k_out, v_out`。 |
+
+#### 调用示例
+
+下面设置三维位置的三行相同，验证此时两种位置编码得到相同结果。将 V 的三行设置为不同值，可以区分 token 行序和物理槽位顺序。
+
+```python
+import torch
+import aiter
+from aiter.ops.fused_qk_norm_mrope_cache_quant import (
+    fused_qk_norm_mrope_3d_cache_pts_quant_shuffle,
+)
+
+T, H, D = 3, 32, 128
+device, dtype = "cuda", torch.bfloat16
+qkv = torch.ones(T, 3 * H, D, device=device, dtype=dtype)
+qkv[:, 2 * H:] = torch.arange(1, T + 1, device=device, dtype=dtype)[:, None, None]
+qw = torch.ones(D, device=device, dtype=dtype)
+kw = torch.ones_like(qw)
+pos = torch.arange(T, device=device, dtype=torch.int64)
+pos3 = pos.repeat(3, 1)
+angles = pos.float()[:, None] * torch.ones(1, D // 2, device=device)
+cos_sin = torch.cat([angles.cos(), angles.sin()], dim=1).to(dtype)
+slots = torch.tensor([3, 0, 2], device=device, dtype=torch.int64)
+scale = torch.tensor(1.0, dtype=torch.float32)
+
+def run(use_mrope):
+    q = torch.empty(T, H, D, device=device, dtype=dtype)
+    kc = torch.zeros(4, H, D, device=device, dtype=dtype)
+    vc = torch.zeros_like(kc)
+    k_out, v_out = torch.empty_like(q), torch.empty_like(q)
+    if use_mrope:
+        fused_qk_norm_mrope_3d_cache_pts_quant_shuffle(
+            qkv, qw, kw, cos_sin, pos3, T, H, H, H, D, True,
+            [24, 20, 20], False, 1e-6, q, kc, vc, slots,
+            scale, scale, k_out, v_out, True, False, 0, 0
+        )
+    else:
+        aiter.fused_qk_norm_rope_cache_pts_quant_shuffle(
+            qkv, qw, kw, cos_sin, pos, T, H, H, H, D, True,
+            1e-6, q, kc, vc, slots, scale, scale, k_out, v_out,
+            True, False, 0, 0
+        )
+    torch.testing.assert_close(kc[slots], k_out)
+    torch.testing.assert_close(vc[slots], v_out)
+    torch.testing.assert_close(v_out, qkv[:, 2 * H:])
+    torch.testing.assert_close(q[0], torch.ones_like(q[0]))
+    return q, k_out
+
+q1, k1 = run(False)
+q3, k3 = run(True)
+torch.testing.assert_close(q1, q3)
+torch.testing.assert_close(k1, k3)
+```
+
+<a id="mhc"></a>
+
+## 10. mHC
+
+### 10.1 `mhc_pre` 与 `mhc_post`
+
+#### 功能描述
+
+mHC（Manifold-Constrained Hyper-Connections）在层间传递多路残差。`aiter.mhc_pre` 将四路残差加权合成一份层输入，并生成两组混合系数。把层输入送入注意力层或前馈网络后，将层输出、原始四路残差和两组系数一起传给 `aiter.mhc_post`，得到下一层的四路残差。
+
+对于每个 token，第 `j` 路输出为
+
+```text
+out[j] = post_mix[j, 0] * x + sum_i(comb_mix[i, j] * residual[i])
+```
+
+#### 参数说明
+
+以下为完整的四路前处理和后处理。`M` 为 token 数，`H` 为每路隐藏维度，示例取 `H=4096`。各张量在同一设备上连续存储。
+
+| 前处理参数 | 类型与形状 | 说明 |
+|---|---|---|
+| `residual` | BF16 `[M, 4, H]` | 原始残差，后处理还会用到 |
+| `fn` | FP32 `[24, 4*H]` | 投影权重。24 个输出依次对应 4 个输入系数、4 个输出系数和 16 个残差混合系数 |
+| `hc_scale`、`hc_base` | FP32 `[3]`、`[24]` | 三组系数分别缩放，再逐项加偏置 |
+| `rms_eps`、`hc_pre_eps`、`hc_sinkhorn_eps` | `float`，默认均为 `1e-6` | 分别用于均方根归一化、层输入混合和 Sinkhorn 归一化 |
+| `hc_post_mult_value` | `float`，默认 `1.0` | 输出混合系数的倍率 |
+| `sinkhorn_repeat` | `int`，默认 `20` | 完整前处理使用正数，控制残差混合矩阵交替归一化的次数 |
+| `use_tf32` | `bool`，默认 `False` | 控制投影权重是否使用 TF32 精度 |
+| 返回值 | 三元组 | 依次为 FP32 `post_mix [M, 4, 1]`、FP32 `comb_mix [M, 4, 4]` 和 BF16 `layer_input [M, H]` |
+
+| 后处理参数 | 类型与形状 | 说明 |
+|---|---|---|
+| `out` | BF16 `[M, 4, H]` | 调用方分配，写入下一层的四路残差 |
+| `x` | BF16 `[M, H]` | 当前层处理 `layer_input` 后的输出 |
+| `residual` | BF16 `[M, 4, H]` | 前处理时传入的残差 |
+| `post_layer_mix`、`comb_res_mix` | FP32 `[M, 4, 1]`、`[M, 4, 4]` | 分别传入 `post_mix` 和 `comb_mix` |
+| 返回值 | `None` | 从 `out` 读取结果 |
+
+`mhc_pre` 自动选择各阶段实现，应用只需调用一次前处理。
+
+| 阶段 | 接口与作用 |
+|---|---|
+| 投影与平方和 | `mhc_pre_gemm_sqrsum` 或 `mhc_pre_gemm_sqrsum_stage1_m128` 计算投影和残差平方和 |
+| 分段归约 | 可选的 `mhc_pre_reduce_splitk` 合并多个分段的部分结果 |
+| 融合计算 | `mhc_pre_big_fuse` 或 `mhc_pre_big_fuse_tlstyle` 生成两组混合系数及层输入 |
+
+#### 调用示例
+
+为便于手算，把四路残差依次设为 1、2、3、4，投影权重和偏置设为零。每路输入权重约为 0.5，合成的层输入约为 5。示例用乘 2 代替模型层，后处理将层输出的 0.5 倍与原始残差的均值 2.5 相加。
+
+```python
+import torch
+import aiter
+
+M, H = 32, 4096
+streams = torch.arange(1, 5, device="cuda", dtype=torch.float32)
+residual = streams.to(torch.bfloat16).view(1, 4, 1).expand(M, 4, H).contiguous()
+fn = torch.zeros((24, 4 * H), dtype=torch.float32, device="cuda")
+scale = torch.ones(3, dtype=torch.float32, device="cuda")
+base = torch.zeros(24, dtype=torch.float32, device="cuda")
+
+post_mix, comb_mix, layer_input = aiter.mhc_pre(residual, fn, scale, base)
+torch.testing.assert_close(layer_input, torch.full_like(layer_input, 5.0))
+
+x = layer_input * 2
+out = torch.empty_like(residual)
+aiter.mhc_post(out, x, residual, post_mix, comb_mix)
+torch.testing.assert_close(out, torch.full_like(out, 7.5))
+```
+
+<a id="sampling"></a>
+
+## 11. 采样
+
+### 11.1 贪心选择与概率采样
+
+#### 功能描述
+
+给定词表上的一行分数，生成下一个 token 的编号。根据输入和选择策略使用下列接口。
+
+| 接口 | 输入 | 选择策略 |
+|---|---|---|
+| `aiter.greedy_sample(out, input)` | 未归一化的 logits | 将分数最大位置的编号写入 `out` |
+| `top_p_sampling_from_probs(probs, top_p, ...)` | 已归一化的概率 | 从概率最高、累计概率达到 `top_p` 的候选中采样 |
+| `top_k_top_p_sampling_from_probs(probs, top_k, top_p, ...)` | 已归一化的概率 | 同时应用 top-k、top-p 两个条件，从两者的交集中采样。仅支持 `filter_apply_order="joint"` |
+
+#### 参数说明
+
+设输入有 `R` 行，词表大小为 `V`。所有张量位于同一设备。两种概率采样接口从 `aiter.ops.sampling` 导入。
+
+| 参数 | 类型与形状 | 说明 |
+|---|---|---|
+| `input` | FP16、BF16 或 FP32 `[R, V]` | 贪心选择使用的连续 logits |
+| `out` | int32 `[R]` | 贪心选择的预分配输出，函数返回 `None` |
+| `probs` | FP16、BF16 或 FP32 `[R, V]` | 每行概率非负且和为 1。可用 `torch.softmax(logits, dim=-1, dtype=torch.float32)` 生成 |
+| `top_k` | `int` 或 int32 `[R]` | 每行保留的候选数，至少为 1 |
+| `top_p` | `float` 或 FP32 `[R]` | 每行累计概率阈值，取 `0 < top_p <= 1` |
+| `indices` | 可选 int32 `[B]` | 指定从哪些输入行采样。第 `b` 个结果取自第 `indices[b]` 行，逐行阈值也按该输入行号读取。省略时 `B=R` |
+| `seed`、`offset` | 可选 `int` | 同时指定时使用给定的随机种子和偏移量。否则使用 `generator` 或设备默认随机数生成器 |
+| 概率采样返回值 | int32 `[B]` | 每个选中行对应一个词表编号，范围为 `[0, V)` |
+
+#### 调用示例
+
+每行设置三个高分候选。贪心选择取第一名，联合采样最多在前两名中选择。最后把输入行顺序反转，并把 `top_p` 设为 0.5，此时仅最高概率的候选就能达到阈值。
+
+```python
+import torch
+import aiter
+from aiter.ops.sampling import top_k_top_p_sampling_from_probs, top_p_sampling_from_probs
+
+logits = torch.full((2, 4096), -20.0, dtype=torch.float32, device="cuda")
+logits[0, :3] = torch.tensor([10., 9., 8.], device="cuda")
+logits[1, :3] = torch.tensor([8., 9., 10.], device="cuda")
+
+greedy = torch.empty(2, dtype=torch.int32, device="cuda")
+aiter.greedy_sample(greedy, logits)
+assert torch.equal(greedy, logits.argmax(dim=-1).int())
+
+probs = torch.softmax(logits, dim=-1)
+joint = top_k_top_p_sampling_from_probs(probs, top_k=2, top_p=0.95, seed=7, offset=0)
+top2 = probs.topk(2, dim=-1).indices
+assert (joint[:, None] == top2).any(dim=-1).all().item()
+
+rows = torch.tensor([1, 0], dtype=torch.int32, device="cuda")
+sampled = top_p_sampling_from_probs(probs, top_p=0.5, indices=rows, seed=7, offset=0)
+assert torch.equal(sampled, greedy.flip(0))
+```
+
+<a id="comm"></a>
+
+## 12. 多卡通信
+
+### 12.1 AllGather、AllReduce 与 ReduceScatter
+
+#### 功能描述
+
+使用 `CustomAllreduce` 时，每个进程绑定一张卡，同一通信组的各个进程按相同顺序调用通信方法。选择接口时，先看下一层需要完整结果还是只需要本卡负责的分片。
+
+| 方法 | 用途 | 返回或写回 |
+|---|---|---|
+| `ca.all_gather_unreg(inp, out=None, dim=0)` | 把各卡输入拷入通信缓冲区，按组内 rank 的顺序拼接 | 每卡返回完整结果。提供 `out` 时返回同一个张量 |
+| `ca.all_gather_reg(inp, out=None, dim=0)` | 用注册形式执行相同的拼接 | 与 `all_gather_unreg` 相同 |
+| `ca.custom_all_reduce(input)` | 对各卡对应元素求和 | 每卡返回与输入同形状的新张量。通信器禁用或输入不满足条件时返回 `None`，调用方需切换到其他通信实现 |
+| `ca.reduce_scatter(inp, out, dim=0)` | 对各卡输入求和，再沿 `dim` 等分，取本 rank 的分片 | 写入必传的 `out`，成功返回 `None`。不满足输入条件时抛出 `ValueError` |
+
+直接使用已注册输入时，输入地址须由通信器登记并在通信完成前保持有效。DTK 构建下，`all_gather_reg` 会转为拷入方式。Fabric 模式只用 `all_gather_unreg`。普通输入建议直接选用 `all_gather_unreg`。
+
+#### 参数说明
+
+设通信组有 `P` 张卡。下表以各卡输入均为 `[M, H]`、沿第 0 维通信为例。
+
+| 参数 | 类型与形状 | 说明 |
+|---|---|---|
+| `group`、`device` | 非 NCCL 进程组、`torch.device` | 示例使用单机两卡、Gloo 进程组和本进程绑定的 HCU |
+| `inp` 或 `input` | 连续张量 `[M, H]` | 各 rank 的形状和 dtype 一致。三类操作均可使用 FP16、BF16 或 FP32，输入总字节数为 16 的倍数 |
+| `dim` | `int`，默认 `0` | AllGather 可选首维或末维，按末维拼接时每行字节数须为 16 的倍数。ReduceScatter 的切分维长度须能被 `P` 整除 |
+| `out` | AllGather 为 `[P*M, H]`，ReduceScatter 为 `[M/P, H]` | 与本卡输入同设备、同 dtype，连续且地址按 16 字节对齐，与输入不重叠。按首维切分时每个分片字节数为 16 的倍数 |
+
+#### 调用示例
+
+将下面的代码保存为 `comm_example.py`，在同一台机器上选两张可互访的卡运行。示例让两卡输入分别为 1 和 2，检查拼接顺序和求和结果。为确认自定义通信实际生效，示例遇到通信器禁用或归约无结果时直接报错。集成到应用时，同一组的所有进程须一致选择通信路径和回退方式。切分前把各卡输入的后半部分加 10，因此 rank 0 应得到 3，rank 1 应得到 23。
+
+```bash
+AITER_AR_TRANSPORT=ipc torchrun --standalone --nproc-per-node=2 comm_example.py
+```
+
+```python
+import os
+
+import torch
+import torch.distributed as dist
+from aiter.dist.device_communicators.custom_all_reduce import CustomAllreduce
+
+device = torch.device("cuda", int(os.environ["LOCAL_RANK"]))
+torch.cuda.set_device(device)
+dist.init_process_group("gloo")
+ca = None
+try:
+    rank = dist.get_rank()
+    assert dist.get_world_size() == 2
+    ca = CustomAllreduce(dist.group.WORLD, device, enable_register_for_capturing=False)
+    if ca.disabled:
+        raise RuntimeError("请检查两张卡的互访条件和通信模块是否可用")
+
+    x = torch.full((4, 256), rank + 1, dtype=torch.bfloat16, device=device)
+    assert ca.should_custom_ag(x, dim=0)
+    buf = x.new_empty((8, 256))
+    gathered = ca.all_gather_unreg(x, out=buf, dim=0)
+    gathered_reg = ca.all_gather_reg(x, dim=0)
+    total = ca.custom_all_reduce(x)
+
+    parts = torch.cat([x, x + 10], dim=0)
+    assert ca.should_custom_rs(parts, dim=0)
+    shard = torch.empty_like(x)
+    ca.reduce_scatter(parts, shard, dim=0)
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    expected = torch.cat([torch.ones_like(x), torch.full_like(x, 2)], dim=0)
+    assert gathered is buf
+    torch.testing.assert_close(gathered, expected)
+    torch.testing.assert_close(gathered_reg, expected)
+    assert total is not None
+    torch.testing.assert_close(total, torch.full_like(x, 3))
+    torch.testing.assert_close(shard, torch.full_like(x, 3 + 20 * rank))
+    print(f"rank {rank} 通信检查通过")
+finally:
+    if ca is not None:
+        ca.close()
+    dist.destroy_process_group()
+```
