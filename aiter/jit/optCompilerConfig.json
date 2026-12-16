@@ -347,26 +347,6 @@
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
-    "module_gdn_conv_ssm_mtp": {
-        "srcs": [
-            "f'{AITER_CSRC_DIR}/pybind/gdn_conv_ssm_mtp_pybind.cpp'",
-            "f'{AITER_CSRC_DIR}/fla/gdn_conv_ssm_mtp_decode.cu'"
-        ],
-        "flags_extra_cc": [
-            "'-Wno-unused-variable'",
-            "'-Wno-unused-parameter'"
-        ],
-        "flags_extra_hip": [
-            "'-Wno-unused-variable'",
-            "'-Wno-unused-parameter'"
-        ],
-        "extra_ldflags": "None",
-        "extra_include": [
-            "f'{AITER_CSRC_DIR}/fla'"
-        ],
-        "verbose": "False",
-        "blob_gen_cmd": "''"
-    },
     "module_gdn_ck": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/ck_gdn_pybind.cpp'",
@@ -395,6 +375,26 @@
         "extra_include": [
             "f'{AITER_CSRC_DIR}/ck_gdn'",
             "f'{CK_DIR}/example_hcu/ck_tile/21_gdn'"
+        ],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
+    "module_gdn_conv_ssm_mtp": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/gdn_conv_ssm_mtp_pybind.cpp'",
+            "f'{AITER_CSRC_DIR}/fla/gdn_conv_ssm_mtp_decode.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'"
+        ],
+        "flags_extra_hip": [
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/fla'"
         ],
         "verbose": "False",
         "blob_gen_cmd": "''"
