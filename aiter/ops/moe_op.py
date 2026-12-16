@@ -528,3 +528,236 @@ def ck_moe_per_token_quant(
 #     block_m: Optional[int] = 32,
 #     sorted_weights: Optional[Tensor] = None,
 # ): ...
+
+
+@compile_ops("module_moe_router_topk", fc_name="fused_bf16_topk_softmax_forward")
+def _fused_bf16_topk_softmax_forward(
+    logits_bf16: Tensor,
+    topk_weights: Tensor,
+    topk_ids: Tensor,
+    top_k: int = 8,
+    renormalize: bool = True,
+) -> None: ...
+
+
+@compile_ops("module_moe_router_topk", fc_name="fused_moe_router_topk_forward")
+def _fused_moe_router_topk_forward(
+    x: Tensor,
+    weight: Tensor,
+    topk_weights: Tensor,
+    topk_ids: Tensor,
+    ws_logits: Tensor,
+    ws_counters: Tensor,
+    top_k: int = 8,
+    renormalize: bool = True,
+    bf16_round_logits: bool = True,
+) -> None: ...
+
+
+_ROUTER_TOPK_WS_CACHE: dict[tuple[int, int], tuple[Tensor, Tensor]] = {}
+
+
+def _get_router_topk_ws(device: torch.device, T: int, E: int) -> tuple[Tensor, Tensor]:
+    dev_idx = device.index if device.index is not None else 0
+    cap_t = max(512, T)
+    key = (dev_idx, E)
+    cached = _ROUTER_TOPK_WS_CACHE.get(key)
+    if cached is not None and cached[0].size(1) >= cap_t:
+        return cached
+    ws_logits = torch.empty((4, cap_t, E), dtype=torch.float32, device=device)
+    ws_counters = torch.zeros((cap_t,), dtype=torch.int32, device=device)
+    _ROUTER_TOPK_WS_CACHE[key] = (ws_logits, ws_counters)
+    return ws_logits, ws_counters
+
+
+def fused_bf16_topk_softmax(
+    logits_bf16: Tensor,
+    top_k: int = 8,
+    renormalize: bool = True,
+    topk_weights: Optional[Tensor] = None,
+    topk_ids: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    """Direct BF16 [T, 256] Wave64 register-only Top-8 Softmax (zero FP32 cast, zero LDS)."""
+    if not logits_bf16.is_contiguous():
+        logits_bf16 = logits_bf16.contiguous()
+    T = logits_bf16.size(0)
+    if topk_weights is None:
+        topk_weights = torch.empty((T, top_k), dtype=torch.float32, device=logits_bf16.device)
+    if topk_ids is None:
+        topk_ids = torch.empty((T, top_k), dtype=torch.int32, device=logits_bf16.device)
+    if T > 0:
+        _fused_bf16_topk_softmax_forward(logits_bf16, topk_weights, topk_ids, top_k, renormalize)
+    return topk_weights, topk_ids
+
+
+def fused_moe_router_topk(
+    x: Tensor,
+    weight: Tensor,
+    top_k: int = 8,
+    renormalize: bool = True,
+    bf16_round_logits: bool = True,
+    topk_weights: Optional[Tensor] = None,
+    topk_ids: Optional[Tensor] = None,
+) -> tuple[Tensor, Tensor]:
+    """Fused MoE Router GEMM + Top-K Softmax (Graph-safe, 0-drift vs BF16 F.linear + topk_softmax)."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not weight.is_contiguous():
+        weight = weight.contiguous()
+    T = x.size(0)
+    E = weight.size(0)
+    if topk_weights is None:
+        topk_weights = torch.empty((T, top_k), dtype=torch.float32, device=x.device)
+    if topk_ids is None:
+        topk_ids = torch.empty((T, top_k), dtype=torch.int32, device=x.device)
+    if T == 0:
+        return topk_weights, topk_ids
+    if bf16_round_logits and E == 256 and top_k == 8:
+        logits_bf16 = torch.nn.functional.linear(x, weight)
+        _fused_bf16_topk_softmax_forward(logits_bf16, topk_weights, topk_ids, top_k, renormalize)
+        return topk_weights, topk_ids
+    ws_logits, ws_counters = _get_router_topk_ws(x.device, T, E)
+    _fused_moe_router_topk_forward(
+        x, weight, topk_weights, topk_ids, ws_logits, ws_counters,
+        top_k, renormalize, bf16_round_logits,
+    )
+    return topk_weights, topk_ids
+@compile_ops("module_moe_shared_expert_gated", fc_name="fused_silu_mul_bf16_forward")
+def _fused_silu_mul_bf16_forward(gu: Tensor, out_h: Tensor) -> None: ...
+
+
+@compile_ops("module_moe_shared_expert_gated", fc_name="fused_expert_gate_scale_forward")
+def _fused_expert_gate_scale_forward(
+    x: Tensor, w_eg: Tensor, mlp: Tensor, out: Tensor
+) -> None: ...
+
+
+@compile_ops("module_moe_shared_expert_gated", fc_name="fused_expert_gate_scale_add_forward")
+def _fused_expert_gate_scale_add_forward(
+    x: Tensor, w_eg: Tensor, mlp: Tensor, routed_out: Optional[Tensor], out: Tensor
+) -> None: ...
+
+
+@compile_ops("module_moe_shared_expert_gated", fc_name="fused_shared_expert_gated_forward")
+def _fused_shared_expert_gated_forward(
+    x: Tensor,
+    w_gate_up: Tensor,
+    w_down: Tensor,
+    w_expert_gate: Optional[Tensor],
+    out: Tensor,
+    ws_h: Tensor,
+    ws_gu: Tensor,
+    ws_h_bf16: Tensor,
+    ws_g: Tensor,
+    ws_tile_cnt: Tensor,
+    ws_barrier: Tensor,
+    ws_d_gen: Tensor,
+) -> None: ...
+
+
+_SHARED_EXPERT_WS_CACHE: dict[tuple[int, int], tuple[Tensor, ...]] = {}
+
+
+def _get_shared_expert_ws(device: torch.device, T: int, I: int) -> tuple[Tensor, ...]:
+    dev_idx = device.index if device.index is not None else 0
+    cap_t = max(256, T)
+    key = (dev_idx, I)
+    cached = _SHARED_EXPERT_WS_CACHE.get(key)
+    if cached is not None and cached[0].size(0) >= cap_t:
+        return cached
+    ws = (
+        torch.empty((cap_t, I), dtype=torch.float32, device=device),
+        torch.empty((cap_t, 2 * I), dtype=torch.float32, device=device),
+        torch.empty((cap_t, I), dtype=torch.bfloat16, device=device),
+        torch.empty((cap_t,), dtype=torch.float32, device=device),
+        torch.zeros((64,), dtype=torch.int32, device=device),
+        torch.zeros((1,), dtype=torch.int32, device=device),
+        torch.zeros((1,), dtype=torch.int32, device=device),
+    )
+    _SHARED_EXPERT_WS_CACHE[key] = ws
+    return ws
+
+
+def fused_silu_mul_bf16(
+    gate_up: Tensor, out: Optional[Tensor] = None
+) -> Tensor:
+    """Fused BF16 SwiGLU: out = silu(gate_up[:, :I]) * gate_up[:, I:]."""
+    if not gate_up.is_contiguous():
+        gate_up = gate_up.contiguous()
+    T, two_i = gate_up.shape
+    I = two_i // 2
+    if out is None:
+        out = torch.empty((T, I), dtype=torch.bfloat16, device=gate_up.device)
+    if T > 0:
+        _fused_silu_mul_bf16_forward(gate_up, out)
+    return out
+
+
+def fused_expert_gate_scale_add(
+    mlp: Tensor,
+    x: Tensor,
+    w_expert_gate: Tensor,
+    routed_out: Optional[Tensor] = None,
+    out: Optional[Tensor] = None,
+) -> Tensor:
+    """Fused sigmoid(x @ w_eg^T) * mlp (+ optional routed_out); supports in-place out=routed_out."""
+    if not mlp.is_contiguous():
+        mlp = mlp.contiguous()
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not w_expert_gate.is_contiguous():
+        w_expert_gate = w_expert_gate.contiguous()
+    if routed_out is not None and not routed_out.is_contiguous():
+        routed_out = routed_out.contiguous()
+    if out is None:
+        out = torch.empty_like(mlp)
+    if x.size(0) > 0:
+        _fused_expert_gate_scale_add_forward(x, w_expert_gate, mlp, routed_out, out)
+    return out
+
+
+def fused_moe_shared_expert_gated(
+    x: Tensor,
+    w_gate_up: Tensor,
+    w_down: Tensor,
+    w_expert_gate: Optional[Tensor] = None,
+    out: Optional[Tensor] = None,
+) -> Tensor:
+    """Fused Shared Expert + optional sigmoid gate (Graph-safe, H=2048)."""
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not w_gate_up.is_contiguous():
+        w_gate_up = w_gate_up.contiguous()
+    if not w_down.is_contiguous():
+        w_down = w_down.contiguous()
+    if w_expert_gate is not None and not w_expert_gate.is_contiguous():
+        w_expert_gate = w_expert_gate.contiguous()
+    T = x.size(0)
+    I = w_down.size(1)
+    if out is None:
+        out = torch.empty_like(x)
+    if T == 0:
+        return out
+    if T >= 2:
+        gu = torch.nn.functional.linear(x, w_gate_up)
+        h_view = torch.empty((T, I), dtype=torch.bfloat16, device=x.device)
+        _fused_silu_mul_bf16_forward(gu, h_view)
+        if w_expert_gate is not None and w_expert_gate.numel() > 0:
+            mlp = torch.nn.functional.linear(h_view, w_down)
+            _fused_expert_gate_scale_forward(x, w_expert_gate, mlp, out)
+        else:
+            torch.mm(h_view, w_down.t(), out=out)
+        return out
+    ws = _get_shared_expert_ws(x.device, T, I)
+    _fused_shared_expert_gated_forward(x, w_gate_up, w_down, w_expert_gate, out, *ws)
+    return out
+@compile_ops("module_masked_moe_sum", fc_name="masked_moe_sum")
+def masked_moe_sum(
+    input: Tensor,
+    topk_ids: Tensor,
+    expert_map: Optional[Tensor],
+    output: Tensor,
+    global_num_experts: int,
+) -> None:
+    """Pure-HIP Masked MoE Sum skipping remote/invalid EP routes (BF16/FP16, H % 8 == 0)."""
+    ...
