@@ -123,5 +123,30 @@ std::vector<torch::Tensor> decode(
     bool store_final_state,
     bool validate_varlen = true);
 
+// Bytes required for ck_gdn_prefill_slot's flat workspace tensor.
+int64_t prefill_slot_workspace_bytes_entry(int64_t tokens,
+                                           int64_t num_chunks,
+                                           int64_t h_v);
+
+// Slot-indexed CK GDN prefill with optional 64-token internal FP32 checkpoint
+// snapshot export. Reads/updates state_pool[state_slots[seq]] in place without
+// materialising dense initial/final states.
+torch::Tensor prefill_slot(
+    const torch::Tensor& q,
+    const torch::Tensor& k,
+    const torch::Tensor& v,
+    const torch::Tensor& g,
+    const torch::Tensor& beta,
+    const torch::Tensor& cu_seqlens,
+    const torch::Tensor& chunk_indices,
+    const torch::Tensor& chunk_offsets,
+    torch::Tensor& state_pool,
+    const torch::Tensor& state_slots,
+    const torch::Tensor& has_history,
+    const std::optional<torch::Tensor>& checkpoint_offsets,
+    const std::optional<torch::Tensor>& checkpoint_slots,
+    const std::optional<torch::Tensor>& workspace,
+    const std::optional<double>& scale);
+
 } // namespace ck_gdn
 } // namespace aiter
