@@ -16,7 +16,7 @@ constexpr int kDimK = 128;
 constexpr int kDimV = 128;
 constexpr int kConvWidth = 4;
 constexpr int kMaxMtpTokens = 8;
-constexpr int kMaxKeepState = 8;
+constexpr int kDtBiasNone = -1;
 constexpr int kDtBiasFloat32 = 0;
 constexpr int kDtBiasBFloat16 = 1;
 constexpr int kDtBiasFloat16 = 2;
@@ -45,6 +45,9 @@ __device__ __forceinline__ float bf16_bits_to_float(uint16_t bits) {
 
 __device__ __forceinline__ uint16_t float_to_bf16_bits_rne(float f) {
     uint32_t u = __float_as_uint(f);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((u >> 16) | 0x0040u);
+    }
     uint32_t lsb = (u >> 16) & 1u;
     return static_cast<uint16_t>((u + 0x7FFFu + lsb) >> 16);
 }
@@ -136,6 +139,9 @@ __device__ __forceinline__ void store_state4<uint16_t>(uint16_t* ptr, float4 val
 }
 
 __device__ __forceinline__ float load_dt_bias(const void* dt_bias, int head, int dt_bias_type) {
+    if (dt_bias == nullptr || dt_bias_type == kDtBiasNone) {
+        return 0.0f;
+    }
     if (dt_bias_type == kDtBiasBFloat16) {
         return bf16_bits_to_float(static_cast<const uint16_t*>(dt_bias)[head]);
     }
@@ -143,6 +149,57 @@ __device__ __forceinline__ float load_dt_bias(const void* dt_bias, int head, int
         return fp16_bits_to_float(static_cast<const uint16_t*>(dt_bias)[head]);
     }
     return static_cast<const float*>(dt_bias)[head];
+}
+
+struct MtpReqInfo {
+    int bos;
+    int num_tokens;
+    int accepted;
+    int tok_off;
+    int conv_slot;
+    int source_slot;
+    bool valid_range;
+    bool valid;
+};
+
+__device__ __forceinline__ MtpReqInfo resolve_mtp_request(
+    const int32_t* __restrict__ state_indices,
+    const int32_t* __restrict__ cu_seqlens,
+    const int32_t* __restrict__ num_accepted_tokens,
+    int req,
+    int L,
+    int state_indices_width,
+    int conv_state_len,
+    int max_query_len,
+    int num_conv_slots,
+    int num_ssm_slots) {
+    MtpReqInfo info{};
+    const int bos = cu_seqlens[req];
+    const int eos = cu_seqlens[req + 1];
+    const int num_tokens = eos - bos;
+    info.bos = bos;
+    info.num_tokens = num_tokens;
+    info.valid_range = (bos >= 0 && eos <= L && num_tokens > 0);
+    if (!info.valid_range || num_tokens > max_query_len || num_tokens > kMaxMtpTokens) {
+        info.valid = false;
+        return info;
+    }
+    const int conv_slot = state_indices[req * state_indices_width];
+    const int accepted = (num_accepted_tokens != nullptr) ? num_accepted_tokens[req] : 1;
+    const int source_slot = (state_indices_width == 1)
+        ? conv_slot
+        : ((accepted > 0 && accepted <= state_indices_width)
+               ? state_indices[req * state_indices_width + accepted - 1]
+               : 0);
+    const int tok_off = (accepted > 0) ? (accepted - 1) : 0;
+    info.accepted = accepted;
+    info.tok_off = tok_off;
+    info.conv_slot = conv_slot;
+    info.source_slot = source_slot;
+    info.valid = (conv_slot > 0 && conv_slot < num_conv_slots) &&
+                 (source_slot > 0 && source_slot < num_ssm_slots) &&
+                 (accepted > 0 && tok_off + 2 < conv_state_len);
+    return info;
 }
 
 template <bool HAS_BIAS, bool APPLY_SILU>
@@ -157,10 +214,13 @@ __global__ void gdn_mtp_conv1d_qk_prep_kernel(
     const int32_t* __restrict__ num_accepted_tokens,
     float* __restrict__ ws_q_norm,
     float* __restrict__ ws_k_norm,
+    int L,
     int HK,
     int state_indices_width,
     int conv_state_len,
     int max_query_len,
+    int num_conv_slots,
+    int num_ssm_slots,
     float scale,
     ConvSsmMtpStrides strides) {
     const int head_slot = blockIdx.x;
@@ -173,49 +233,39 @@ __global__ void gdn_mtp_conv1d_qk_prep_kernel(
     const int hk = is_k ? (head_slot - HK) : head_slot;
     const int ch = head_slot * kDimK + c_local;
 
-    const int conv_slot = state_indices[req * state_indices_width];
-    const int bos = cu_seqlens[req];
-    const int eos = cu_seqlens[req + 1];
-    const int num_tokens = eos - bos;
-    if (conv_slot <= 0 || num_tokens <= 0 || num_tokens > kMaxMtpTokens) {
+    const MtpReqInfo info = resolve_mtp_request(
+        state_indices, cu_seqlens, num_accepted_tokens,
+        req, L, state_indices_width, conv_state_len, max_query_len,
+        num_conv_slots, num_ssm_slots);
+    if (!info.valid) {
         return;
     }
 
-    const int accepted = num_accepted_tokens[req];
-    const int tok_off = (accepted > 0) ? (accepted - 1) : 0;
-
-    const int eff_state_len = conv_state_len - (max_query_len - num_tokens);
-    const int keep_len = eff_state_len - num_tokens;
+    const int bos = info.bos;
+    const int num_tokens = info.num_tokens;
+    const int tok_off = info.tok_off;
 
     uint16_t* cs_base = conv_state
-        + static_cast<int64_t>(conv_slot) * strides.conv_slot
+        + static_cast<int64_t>(info.conv_slot) * strides.conv_slot
         + static_cast<int64_t>(ch) * strides.conv_dim;
 
-    float col0 = bf16_bits_to_float(cs_base[(tok_off + 0) * strides.conv_tok]);
-    float col1 = bf16_bits_to_float(cs_base[(tok_off + 1) * strides.conv_tok]);
-    float col2 = bf16_bits_to_float(cs_base[(tok_off + 2) * strides.conv_tok]);
+    uint16_t buf_bits[3 + kMaxMtpTokens];
+    buf_bits[0] = cs_base[static_cast<int64_t>(tok_off + 0) * strides.conv_tok];
+    buf_bits[1] = cs_base[static_cast<int64_t>(tok_off + 1) * strides.conv_tok];
+    buf_bits[2] = cs_base[static_cast<int64_t>(tok_off + 2) * strides.conv_tok];
+    float col0 = bf16_bits_to_float(buf_bits[0]);
+    float col1 = bf16_bits_to_float(buf_bits[1]);
+    float col2 = bf16_bits_to_float(buf_bits[2]);
 
-    uint16_t keep_bits[kMaxKeepState];
-    #pragma unroll
-    for (int i = 0; i < kMaxKeepState; ++i) {
-        if (i < keep_len) {
-            keep_bits[i] = cs_base[(tok_off + 1 + i) * strides.conv_tok];
-        }
-    }
-
-    uint16_t x_bits[kMaxMtpTokens];
     for (int t = 0; t < num_tokens; ++t) {
-        x_bits[t] = raw_qkv[static_cast<int64_t>(bos + t) * strides.raw_qkv_row + ch];
+        buf_bits[3 + t] = raw_qkv[static_cast<int64_t>(bos + t) * strides.raw_qkv_row + ch];
     }
 
-    for (int i = 0; i < keep_len && i < kMaxKeepState; ++i) {
-        cs_base[static_cast<int64_t>(i) * strides.conv_tok] = keep_bits[i];
-    }
-    for (int t = 0; t < num_tokens; ++t) {
-        const int dst_idx = keep_len + t;
-        if (dst_idx >= 0 && dst_idx < eff_state_len) {
-            cs_base[static_cast<int64_t>(dst_idx) * strides.conv_tok] = x_bits[t];
-        }
+    const int total_buf = 3 + num_tokens;
+    const int write_len = (2 + num_tokens <= conv_state_len) ? (2 + num_tokens) : conv_state_len;
+    const int buf_start = total_buf - write_len;
+    for (int i = 0; i < write_len; ++i) {
+        cs_base[static_cast<int64_t>(i) * strides.conv_tok] = buf_bits[buf_start + i];
     }
 
     const int64_t w_base = static_cast<int64_t>(ch) * strides.conv_w_dim;
@@ -230,7 +280,7 @@ __global__ void gdn_mtp_conv1d_qk_prep_kernel(
     float* dst_base = is_k ? ws_k_norm : ws_q_norm;
 
     for (int t = 0; t < num_tokens; ++t) {
-        const float xt = bf16_bits_to_float(x_bits[t]);
+        const float xt = bf16_bits_to_float(buf_bits[3 + t]);
         float acc = bias_val + col0 * w0 + col1 * w1 + col2 * w2 + xt * w3;
         col0 = col1;
         col1 = col2;
@@ -269,11 +319,14 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
     const int32_t* __restrict__ num_accepted_tokens,
     StateT* __restrict__ ssm_state,
     uint16_t* __restrict__ out,
+    int L,
     int HK,
     int HV,
     int state_indices_width,
     int conv_state_len,
     int max_query_len,
+    int num_conv_slots,
+    int num_ssm_slots,
     int dt_bias_type,
     ConvSsmMtpStrides strides) {
     constexpr int kChunkV = 32;
@@ -288,29 +341,27 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
     const int sub_warp = tid >> 5;
     const int sub_lane = tid & 31;
 
-    const int bos = cu_seqlens[req];
-    const int eos = cu_seqlens[req + 1];
-    const int num_tokens = eos - bos;
-    if (num_tokens <= 0) {
-        return;
-    }
-
-    const int accepted = num_accepted_tokens[req];
-    const int source_slot =
-        (accepted > 0 && accepted <= state_indices_width)
-            ? state_indices[req * state_indices_width + accepted - 1]
-            : 0;
-    const int conv_slot = state_indices[req * state_indices_width];
-
-    if (source_slot <= 0 || conv_slot <= 0 || num_tokens > kMaxMtpTokens) {
-        if (sub_warp < num_tokens) {
-            const int token = bos + sub_warp;
-            const int64_t out_offset =
-                (static_cast<int64_t>(token) * HV + value_head) * kDimV + v_tile_base + sub_lane;
-            out[out_offset] = 0;
+    const MtpReqInfo info = resolve_mtp_request(
+        state_indices, cu_seqlens, num_accepted_tokens,
+        req, L, state_indices_width, conv_state_len, max_query_len,
+        num_conv_slots, num_ssm_slots);
+    if (!info.valid) {
+        if (info.valid_range) {
+            for (int t = sub_warp; t < info.num_tokens; t += 8) {
+                const int token = info.bos + t;
+                const int64_t out_offset =
+                    (static_cast<int64_t>(token) * HV + value_head) * kDimV + v_tile_base + sub_lane;
+                out[out_offset] = 0;
+            }
         }
         return;
     }
+
+    const int bos = info.bos;
+    const int num_tokens = info.num_tokens;
+    const int tok_off = info.tok_off;
+    const int conv_slot = info.conv_slot;
+    const int source_slot = info.source_slot;
 
     const int key_head = value_head / ValueHeadsPerKeyHead;
 
@@ -343,39 +394,28 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
     const int v_conv_subwarp = (num_tokens < 8) ? 7 : 0;
     if (sub_warp == v_conv_subwarp) {
         const int ch = 2 * HK * kDimK + value_head * kDimV + v_tile_base + sub_lane;
-        const int tok_off = (accepted > 0) ? (accepted - 1) : 0;
-        const int eff_state_len = conv_state_len - (max_query_len - num_tokens);
-        const int keep_len = eff_state_len - num_tokens;
 
         uint16_t* cs_base = conv_state
             + static_cast<int64_t>(conv_slot) * strides.conv_slot
             + static_cast<int64_t>(ch) * strides.conv_dim;
 
-        float col0 = bf16_bits_to_float(cs_base[(tok_off + 0) * strides.conv_tok]);
-        float col1 = bf16_bits_to_float(cs_base[(tok_off + 1) * strides.conv_tok]);
-        float col2 = bf16_bits_to_float(cs_base[(tok_off + 2) * strides.conv_tok]);
+        uint16_t buf_bits[3 + kMaxMtpTokens];
+        buf_bits[0] = cs_base[static_cast<int64_t>(tok_off + 0) * strides.conv_tok];
+        buf_bits[1] = cs_base[static_cast<int64_t>(tok_off + 1) * strides.conv_tok];
+        buf_bits[2] = cs_base[static_cast<int64_t>(tok_off + 2) * strides.conv_tok];
+        float col0 = bf16_bits_to_float(buf_bits[0]);
+        float col1 = bf16_bits_to_float(buf_bits[1]);
+        float col2 = bf16_bits_to_float(buf_bits[2]);
 
-        uint16_t keep_bits[kMaxKeepState];
-        #pragma unroll
-        for (int i = 0; i < kMaxKeepState; ++i) {
-            if (i < keep_len) {
-                keep_bits[i] = cs_base[(tok_off + 1 + i) * strides.conv_tok];
-            }
-        }
-
-        uint16_t x_bits[kMaxMtpTokens];
         for (int t = 0; t < num_tokens; ++t) {
-            x_bits[t] = raw_qkv[static_cast<int64_t>(bos + t) * strides.raw_qkv_row + ch];
+            buf_bits[3 + t] = raw_qkv[static_cast<int64_t>(bos + t) * strides.raw_qkv_row + ch];
         }
 
-        for (int i = 0; i < keep_len && i < kMaxKeepState; ++i) {
-            cs_base[static_cast<int64_t>(i) * strides.conv_tok] = keep_bits[i];
-        }
-        for (int t = 0; t < num_tokens; ++t) {
-            const int dst_idx = keep_len + t;
-            if (dst_idx >= 0 && dst_idx < eff_state_len) {
-                cs_base[static_cast<int64_t>(dst_idx) * strides.conv_tok] = x_bits[t];
-            }
+        const int total_buf = 3 + num_tokens;
+        const int write_len = (2 + num_tokens <= conv_state_len) ? (2 + num_tokens) : conv_state_len;
+        const int buf_start = total_buf - write_len;
+        for (int i = 0; i < write_len; ++i) {
+            cs_base[static_cast<int64_t>(i) * strides.conv_tok] = buf_bits[buf_start + i];
         }
 
         const int64_t w_base = static_cast<int64_t>(ch) * strides.conv_w_dim;
@@ -386,7 +426,7 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
         const float bias_val = HAS_BIAS ? bf16_bits_to_float(conv_bias[ch]) : 0.0f;
 
         for (int t = 0; t < num_tokens; ++t) {
-            const float xt = bf16_bits_to_float(x_bits[t]);
+            const float xt = bf16_bits_to_float(buf_bits[3 + t]);
             float acc = bias_val + col0 * w0 + col1 * w1 + col2 * w2 + xt * w3;
             col0 = col1;
             col1 = col2;
@@ -418,8 +458,13 @@ __global__ void gdn_mtp_conv1d_v_ssm_v32_nt_kernel(
         const float decay = shared_decay[t];
         const float beta = shared_beta[t];
 
-        const int dest_slot = state_indices[req * state_indices_width + t];
-        StateT* dest_state = (dest_slot > 0)
+        const int dest_slot = (state_indices_width == 1)
+            ? conv_slot
+            : ((t < state_indices_width) ? state_indices[req * state_indices_width + t] : 0);
+        const bool should_store =
+            (dest_slot > 0 && dest_slot < num_ssm_slots) &&
+            (state_indices_width > 1 || t == num_tokens - 1);
+        StateT* dest_state = should_store
             ? (ssm_state + static_cast<int64_t>(dest_slot) * strides.ssm_slot +
                static_cast<int64_t>(value_head) * (kDimV * kDimK))
             : nullptr;
@@ -554,6 +599,8 @@ int gdn_conv_ssm_mtp_nt_launch(
     int sidx_w,
     int conv_state_len,
     int mql,
+    int num_conv_slots,
+    int num_ssm_slots,
     int has_bias,
     int apply_silu,
     int ssm_is_fp32,
@@ -574,8 +621,10 @@ int gdn_conv_ssm_mtp_nt_launch(
     int64_t ssm_slot,
     void* stream_ptr) {
     if (num_requests <= 0 || L <= 0) return 0;
+    if (HK <= 0 || HV <= 0 || HV % HK != 0) return -1;
     const int ratio = HV / HK;
     if (ratio != 1 && ratio != 2 && ratio != 3 && ratio != 4 && ratio != 8) return -1;
+    if (mql < 1 || mql > kMaxMtpTokens || conv_state_len < (kConvWidth - 1)) return -2;
 
     const ConvSsmMtpStrides strides{
         raw_qkv_row, conv_slot, conv_dim, conv_tok,
@@ -603,19 +652,19 @@ int gdn_conv_ssm_mtp_nt_launch(
     if (has_bias && apply_silu) {
         hipLaunchKernelGGL((gdn_mtp_conv1d_qk_prep_kernel<true, true>), qk_grid, qk_block, 0, stream,
             qkv_p, cs_p, cw_p, bias_p, sidx_p, cu_p, acc_p, wsq_p, wsk_p,
-            HK, sidx_w, conv_state_len, mql, scale, strides);
+            L, HK, sidx_w, conv_state_len, mql, num_conv_slots, num_ssm_slots, scale, strides);
     } else if (!has_bias && apply_silu) {
         hipLaunchKernelGGL((gdn_mtp_conv1d_qk_prep_kernel<false, true>), qk_grid, qk_block, 0, stream,
             qkv_p, cs_p, cw_p, bias_p, sidx_p, cu_p, acc_p, wsq_p, wsk_p,
-            HK, sidx_w, conv_state_len, mql, scale, strides);
+            L, HK, sidx_w, conv_state_len, mql, num_conv_slots, num_ssm_slots, scale, strides);
     } else if (has_bias && !apply_silu) {
         hipLaunchKernelGGL((gdn_mtp_conv1d_qk_prep_kernel<true, false>), qk_grid, qk_block, 0, stream,
             qkv_p, cs_p, cw_p, bias_p, sidx_p, cu_p, acc_p, wsq_p, wsk_p,
-            HK, sidx_w, conv_state_len, mql, scale, strides);
+            L, HK, sidx_w, conv_state_len, mql, num_conv_slots, num_ssm_slots, scale, strides);
     } else {
         hipLaunchKernelGGL((gdn_mtp_conv1d_qk_prep_kernel<false, false>), qk_grid, qk_block, 0, stream,
             qkv_p, cs_p, cw_p, bias_p, sidx_p, cu_p, acc_p, wsq_p, wsk_p,
-            HK, sidx_w, conv_state_len, mql, scale, strides);
+            L, HK, sidx_w, conv_state_len, mql, num_conv_slots, num_ssm_slots, scale, strides);
     }
 
     dim3 ssm_grid(4, HV, num_requests);
@@ -627,7 +676,8 @@ int gdn_conv_ssm_mtp_nt_launch(
         ssm_grid, ssm_block, 0, stream,                                                   \
         qkv_p, cs_p, cw_p, bias_p, wsq_p, wsk_p, a_p, b_p, alog_p, dt_bias_ptr,           \
         sidx_p, cu_p, acc_p, reinterpret_cast<STATE_T*>(ssm_state_ptr), out_p,            \
-        HK, HV, sidx_w, conv_state_len, mql, dt_bias_type, strides)
+        L, HK, HV, sidx_w, conv_state_len, mql, num_conv_slots, num_ssm_slots,            \
+        dt_bias_type, strides)
 
 #define DISPATCH_BIAS_SILU(STATE_T, RATIO)                                                \
     if (has_bias && apply_silu)       { LAUNCH_V_SSM(STATE_T, RATIO, true, true); }       \
@@ -704,35 +754,84 @@ torch::Tensor fused_gdn_conv_ssm_mtp_decode(
     const std::optional<torch::Tensor>& ws_q_norm,
     const std::optional<torch::Tensor>& ws_k_norm)
 {
-    TORCH_CHECK(raw_qkv.is_cuda() && raw_qkv.scalar_type() == at::kBFloat16 && raw_qkv.dim() == 2,
-                "raw_qkv must be 2D CUDA bfloat16 [L, (2*HK + HV)*128]");
-    TORCH_CHECK(conv_state.is_cuda() && conv_state.scalar_type() == at::kBFloat16 && conv_state.dim() == 3,
-                "conv_state must be 3D CUDA bfloat16");
-    TORCH_CHECK(conv_weight.is_cuda() && conv_weight.scalar_type() == at::kBFloat16 && conv_weight.dim() == 2,
-                "conv_weight must be 2D CUDA bfloat16 [D, W]");
-    TORCH_CHECK(a.is_cuda() && a.scalar_type() == at::kBFloat16 && a.dim() == 2,
-                "a must be 2D CUDA bfloat16 [L, HV]");
-    TORCH_CHECK(b.is_cuda() && b.scalar_type() == at::kBFloat16 && b.dim() == 2,
-                "b must be 2D CUDA bfloat16 [L, HV]");
-    TORCH_CHECK(a_log.is_cuda() && a_log.is_contiguous() && a_log.scalar_type() == at::kFloat,
-                "a_log must be contiguous CUDA float32 [HV]");
-    TORCH_CHECK(state_indices.is_cuda() && state_indices.is_contiguous() && state_indices.scalar_type() == at::kInt,
-                "state_indices must be contiguous CUDA int32");
-    TORCH_CHECK(cu_seqlens.is_cuda() && cu_seqlens.is_contiguous() && cu_seqlens.scalar_type() == at::kInt,
-                "cu_seqlens must be contiguous CUDA int32 [num_reqs + 1]");
-    TORCH_CHECK(ssm_state.is_cuda() && ssm_state.dim() == 4 &&
-                    (ssm_state.scalar_type() == at::kFloat || ssm_state.scalar_type() == at::kBFloat16),
-                "ssm_state must be 4D CUDA float32 or bfloat16 [slots, HV, 128, 128]");
-    TORCH_CHECK(output_gate.is_cuda() && output_gate.scalar_type() == at::kBFloat16,
-                "output_gate must be CUDA bfloat16");
-    TORCH_CHECK(norm_weight.is_cuda() && norm_weight.is_contiguous() &&
-                    (norm_weight.scalar_type() == at::kFloat || norm_weight.scalar_type() == at::kBFloat16),
-                "norm_weight must be contiguous CUDA float32 or bfloat16");
+    TORCH_CHECK(num_k_heads > 0 && num_v_heads > 0 && num_v_heads % num_k_heads == 0,
+                "num_k_heads and num_v_heads must be positive with num_v_heads divisible by num_k_heads");
+    const int64_t head_ratio = num_v_heads / num_k_heads;
+    TORCH_CHECK(head_ratio == 1 || head_ratio == 2 || head_ratio == 3 ||
+                    head_ratio == 4 || head_ratio == 8,
+                "num_v_heads / num_k_heads must be in {1, 2, 3, 4, 8}, got ", head_ratio);
+    TORCH_CHECK(max_query_len >= 1 && max_query_len <= kMaxMtpTokens,
+                "max_query_len must be in [1, ", kMaxMtpTokens, "], got ", max_query_len);
 
-    const int64_t L            = raw_qkv.size(0);
+    const int64_t conv_dim_sz = (2 * num_k_heads + num_v_heads) * kDimK;
+    TORCH_CHECK(raw_qkv.is_cuda() && raw_qkv.scalar_type() == at::kBFloat16 &&
+                    raw_qkv.dim() == 2 && raw_qkv.size(1) == conv_dim_sz && raw_qkv.stride(1) == 1,
+                "raw_qkv must be 2D CUDA bfloat16 [L, (2*HK + HV)*128] with contiguous last dim");
+    const int64_t L = raw_qkv.size(0);
+
+    TORCH_CHECK(conv_state.is_cuda() && conv_state.scalar_type() == at::kBFloat16 &&
+                    conv_state.dim() == 3 && conv_state.size(0) >= 1,
+                "conv_state must be 3D CUDA bfloat16 [num_slots, D, state_len] or [num_slots, state_len, D]");
+    TORCH_CHECK(conv_weight.is_cuda() && conv_weight.scalar_type() == at::kBFloat16 &&
+                    conv_weight.dim() == 2 && conv_weight.size(0) == conv_dim_sz &&
+                    conv_weight.size(1) == kConvWidth,
+                "conv_weight must be 2D CUDA bfloat16 [D, 4]");
+    TORCH_CHECK(a.is_cuda() && a.scalar_type() == at::kBFloat16 && a.dim() == 2 &&
+                    a.size(0) == L && a.size(1) == num_v_heads && a.stride(1) == 1,
+                "a must be 2D CUDA bfloat16 [L, HV] with contiguous last dim");
+    TORCH_CHECK(b.is_cuda() && b.scalar_type() == at::kBFloat16 && b.dim() == 2 &&
+                    b.size(0) == L && b.size(1) == num_v_heads && b.stride(1) == 1,
+                "b must be 2D CUDA bfloat16 [L, HV] with contiguous last dim");
+    TORCH_CHECK(a_log.is_cuda() && a_log.is_contiguous() && a_log.scalar_type() == at::kFloat &&
+                    a_log.dim() == 1 && a_log.size(0) == num_v_heads,
+                "a_log must be 1D contiguous CUDA float32 [HV]");
+    TORCH_CHECK(cu_seqlens.is_cuda() && cu_seqlens.is_contiguous() &&
+                    cu_seqlens.scalar_type() == at::kInt && cu_seqlens.dim() == 1 &&
+                    cu_seqlens.size(0) >= 1,
+                "cu_seqlens must be 1D contiguous CUDA int32 [num_reqs + 1]");
     const int64_t num_requests = cu_seqlens.size(0) - 1;
-    const int64_t conv_dim_sz  = (2 * num_k_heads + num_v_heads) * 128;
-    const int64_t sidx_w       = state_indices.dim() == 2 ? state_indices.size(1) : 1;
+
+    TORCH_CHECK(state_indices.is_cuda() && state_indices.is_contiguous() &&
+                    state_indices.scalar_type() == at::kInt &&
+                    (state_indices.dim() == 1 || state_indices.dim() == 2) &&
+                    state_indices.size(0) >= num_requests,
+                "state_indices must be contiguous CUDA int32 [num_reqs] or [num_reqs, width]");
+    const int64_t sidx_w = state_indices.dim() == 2 ? state_indices.size(1) : 1;
+    if (state_indices.dim() == 2) {
+        TORCH_CHECK(sidx_w >= max_query_len,
+                    "2D state_indices width (", sidx_w, ") must be >= max_query_len (",
+                    max_query_len, ")");
+    }
+
+    TORCH_CHECK(ssm_state.is_cuda() && ssm_state.dim() == 4 &&
+                    (ssm_state.scalar_type() == at::kFloat || ssm_state.scalar_type() == at::kBFloat16) &&
+                    ssm_state.size(0) >= 1 && ssm_state.size(1) == num_v_heads &&
+                    ssm_state.size(2) == kDimV && ssm_state.size(3) == kDimK &&
+                    ssm_state.stride(1) == kDimV * kDimK && ssm_state.stride(2) == kDimK &&
+                    ssm_state.stride(3) == 1 && (ssm_state.stride(0) % 4 == 0),
+                "ssm_state must be 4D CUDA float32/bfloat16 [slots, HV, 128, 128] with contiguous inner dims");
+    const size_t ssm_align = (ssm_state.scalar_type() == at::kFloat) ? alignof(floatx4) : alignof(bf16x4);
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(ssm_state.data_ptr()) % ssm_align) == 0,
+                "ssm_state base pointer must be ", ssm_align, "-byte aligned");
+
+    TORCH_CHECK(output_gate.is_cuda() && output_gate.scalar_type() == at::kBFloat16 &&
+                    (output_gate.dim() == 2 || output_gate.dim() == 3) &&
+                    output_gate.size(0) == L && (output_gate.stride(0) % 4 == 0) &&
+                    (reinterpret_cast<uintptr_t>(output_gate.data_ptr()) % alignof(bf16x4)) == 0,
+                "output_gate must be 2D/3D CUDA bfloat16 [L, HV*128] or [L, HV, 128]");
+    if (output_gate.dim() == 2) {
+        TORCH_CHECK(output_gate.size(1) == num_v_heads * kDimV && output_gate.stride(1) == 1,
+                    "2D output_gate must have shape [L, HV*128] with contiguous last dim");
+    } else {
+        TORCH_CHECK(output_gate.size(1) == num_v_heads && output_gate.size(2) == kDimV &&
+                        output_gate.stride(1) == kDimV && output_gate.stride(2) == 1,
+                    "3D output_gate must have shape [L, HV, 128] with contiguous inner dims");
+    }
+
+    TORCH_CHECK(norm_weight.is_cuda() && norm_weight.is_contiguous() &&
+                    (norm_weight.scalar_type() == at::kFloat || norm_weight.scalar_type() == at::kBFloat16) &&
+                    norm_weight.dim() == 1 && norm_weight.size(0) == kDimV,
+                "norm_weight must be 1D contiguous CUDA float32 or bfloat16 [128]");
 
     // Auto-detect conv_state layout: DS [slots, D, state_len] vs SD [slots, state_len, D]
     int64_t conv_state_len = 0;
@@ -750,14 +849,39 @@ torch::Tensor fused_gdn_conv_ssm_mtp_decode(
         conv_tok_stride = conv_state.stride(1);
     }
 
-    const int has_bias = (conv_bias.has_value() && conv_bias->defined()) ? 1 : 0;
-    const void* bias_ptr = has_bias ? conv_bias->data_ptr() : nullptr;
+    const bool has_acc = num_accepted_tokens.has_value() && num_accepted_tokens->defined();
+    const void* acc_ptr = nullptr;
+    if (has_acc) {
+        TORCH_CHECK(num_accepted_tokens->is_cuda() && num_accepted_tokens->is_contiguous() &&
+                        num_accepted_tokens->scalar_type() == at::kInt &&
+                        num_accepted_tokens->dim() == 1 &&
+                        num_accepted_tokens->size(0) >= num_requests,
+                    "num_accepted_tokens must be 1D contiguous CUDA int32 [num_reqs]");
+        acc_ptr = num_accepted_tokens->data_ptr();
+    }
 
-    int dt_bias_type = kDtBiasFloat32;
-    torch::Tensor zero_dt_bias;
+    const int64_t min_conv_state_len =
+        (has_acc || state_indices.dim() == 2) ? (kConvWidth - 1 + max_query_len - 1) : (kConvWidth - 1);
+    TORCH_CHECK(conv_state_len >= min_conv_state_len,
+                "conv_state length (", conv_state_len, ") must be >= ", min_conv_state_len,
+                " (W-1=", kConvWidth - 1, ", max_query_len=", max_query_len, ")");
+
+    const int has_bias = (conv_bias.has_value() && conv_bias->defined()) ? 1 : 0;
+    const void* bias_ptr = nullptr;
+    if (has_bias) {
+        TORCH_CHECK(conv_bias->is_cuda() && conv_bias->is_contiguous() &&
+                        conv_bias->scalar_type() == at::kBFloat16 &&
+                        conv_bias->dim() == 1 && conv_bias->size(0) == conv_dim_sz,
+                    "conv_bias must be 1D contiguous CUDA bfloat16 [D]");
+        bias_ptr = conv_bias->data_ptr();
+    }
+
+    int dt_bias_type = kDtBiasNone;
     const void* dt_bias_ptr = nullptr;
     if (dt_bias.has_value() && dt_bias->defined()) {
-        TORCH_CHECK(dt_bias->is_cuda() && dt_bias->is_contiguous(), "dt_bias must be contiguous CUDA");
+        TORCH_CHECK(dt_bias->is_cuda() && dt_bias->is_contiguous() &&
+                        dt_bias->dim() == 1 && dt_bias->size(0) == num_v_heads,
+                    "dt_bias must be 1D contiguous CUDA [HV]");
         dt_bias_ptr = dt_bias->data_ptr();
         if (dt_bias->scalar_type() == at::kFloat) {
             dt_bias_type = kDtBiasFloat32;
@@ -768,34 +892,45 @@ torch::Tensor fused_gdn_conv_ssm_mtp_decode(
         } else {
             TORCH_CHECK(false, "dt_bias must be float32, bfloat16, or float16");
         }
+    }
+
+    torch::Tensor out_t;
+    if (out.has_value() && out->defined()) {
+        TORCH_CHECK(out->is_cuda() && out->is_contiguous() &&
+                        out->scalar_type() == at::kBFloat16 && out->dim() == 3 &&
+                        out->size(0) == L && out->size(1) == num_v_heads && out->size(2) == kDimV,
+                    "out must be contiguous CUDA bfloat16 [L, HV, 128]");
+        out_t = *out;
     } else {
-        zero_dt_bias = torch::zeros({num_v_heads}, raw_qkv.options().dtype(at::kFloat));
-        dt_bias_ptr = zero_dt_bias.data_ptr();
-        dt_bias_type = kDtBiasFloat32;
+        out_t = torch::empty({L, num_v_heads, kDimV}, raw_qkv.options());
     }
 
-    const void* acc_ptr = nullptr;
-    if (num_accepted_tokens.has_value() && num_accepted_tokens->defined()) {
-        TORCH_CHECK(num_accepted_tokens->is_cuda() && num_accepted_tokens->is_contiguous() &&
-                        num_accepted_tokens->scalar_type() == at::kInt,
-                    "num_accepted_tokens must be contiguous CUDA int32");
-        acc_ptr = num_accepted_tokens->data_ptr();
+    torch::Tensor wsq_t;
+    if (ws_q_norm.has_value() && ws_q_norm->defined()) {
+        TORCH_CHECK(ws_q_norm->is_cuda() && ws_q_norm->is_contiguous() &&
+                        ws_q_norm->scalar_type() == at::kFloat && ws_q_norm->dim() == 3 &&
+                        ws_q_norm->size(0) == L && ws_q_norm->size(1) == num_k_heads &&
+                        ws_q_norm->size(2) == kDimK,
+                    "ws_q_norm must be contiguous CUDA float32 [L, HK, 128]");
+        wsq_t = *ws_q_norm;
+    } else {
+        wsq_t = torch::empty({L, num_k_heads, kDimK}, raw_qkv.options().dtype(at::kFloat));
     }
 
-    torch::Tensor out_t = (out.has_value() && out->defined())
-                              ? *out
-                              : torch::empty({L, num_v_heads, 128}, raw_qkv.options());
-    torch::Tensor wsq_t = (ws_q_norm.has_value() && ws_q_norm->defined())
-                              ? *ws_q_norm
-                              : torch::empty({L, num_k_heads, 128}, raw_qkv.options().dtype(at::kFloat));
-    torch::Tensor wsk_t = (ws_k_norm.has_value() && ws_k_norm->defined())
-                              ? *ws_k_norm
-                              : torch::empty({L, num_k_heads, 128}, raw_qkv.options().dtype(at::kFloat));
+    torch::Tensor wsk_t;
+    if (ws_k_norm.has_value() && ws_k_norm->defined()) {
+        TORCH_CHECK(ws_k_norm->is_cuda() && ws_k_norm->is_contiguous() &&
+                        ws_k_norm->scalar_type() == at::kFloat && ws_k_norm->dim() == 3 &&
+                        ws_k_norm->size(0) == L && ws_k_norm->size(1) == num_k_heads &&
+                        ws_k_norm->size(2) == kDimK,
+                    "ws_k_norm must be contiguous CUDA float32 [L, HK, 128]");
+        wsk_t = *ws_k_norm;
+    } else {
+        wsk_t = torch::empty({L, num_k_heads, kDimK}, raw_qkv.options().dtype(at::kFloat));
+    }
 
     const float eff_scale = scale > 0.0 ? static_cast<float>(scale) : (1.0f / std::sqrt(128.0f));
-    const int64_t gate_row = output_gate.dim() == 2
-                                 ? output_gate.stride(0)
-                                 : output_gate.stride(0);
+    const int64_t gate_row = output_gate.stride(0);
     hipStream_t stream = at::hip::getCurrentHIPStream().stream();
 
     const int rc = gdn_conv_ssm_mtp_nt_launch(
@@ -823,6 +958,8 @@ torch::Tensor fused_gdn_conv_ssm_mtp_decode(
         static_cast<int>(sidx_w),
         static_cast<int>(conv_state_len),
         static_cast<int>(max_query_len),
+        static_cast<int>(conv_state.size(0)),
+        static_cast<int>(ssm_state.size(0)),
         has_bias,
         apply_silu ? 1 : 0,
         ssm_state.scalar_type() == at::kFloat ? 1 : 0,

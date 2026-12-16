@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
-"""Accuracy, FP32 checkpoint snapshot, NULL slot 0, and HIP Graph replay tests
-for `aiter.ck_gdn_prefill_slot`."""
+"""Accuracy, short-batch (T<=256), FP32 checkpoint snapshot, Export=False,
+NULL slot 0, input validation, and 50x HIP Graph replay tests for
+`aiter.ck_gdn_prefill_slot`."""
 
 from __future__ import annotations
 
@@ -101,6 +102,74 @@ def test_ck_gdn_prefill_slot_cold_warm_and_checkpoint():
     assert torch.equal(pool[0], torch.full_like(pool[0], 123.0))
 
 
+def test_ck_gdn_prefill_slot_short_batch_null_slot_and_no_export():
+    """Covers T <= 256 (single/multi short sequences), Export=False (checkpoint=None),
+    actual NULL slot 0 in state_slots, and scale=0.0 fallback."""
+    dev = torch.device("cuda")
+    for lengths in ([37], [64, 50], [128]):
+        q, k, v, g, beta, cu, c_idx, c_off = _make_inputs(lengths, seed=303 + sum(lengths))
+        batch = len(lengths)
+        init_dense = torch.zeros((batch, 32, 128, 128), dtype=torch.float32, device=dev)
+        ref_out, ref_final = aiter.ck_gdn_prefill(
+            q, k, v, g, beta,
+            initial_state=init_dense,
+            cu_seqlens=cu,
+            use_g=True,
+            use_exp2=False,
+            transpose_state=True,
+            output_final_state=True,
+        )
+
+        pool = torch.zeros((batch + 2, 32, 128, 128), dtype=torch.float32, device=dev)
+        pool[0].fill_(77.0)
+        # Put NULL slot 0 on the last sequence (even with has_history=True, must be ignored)
+        slots_list = list(range(1, batch)) + [0]
+        state_slots = torch.tensor(slots_list, dtype=torch.int32, device=dev)
+        has_history = torch.tensor([False] * (batch - 1) + [True], dtype=torch.bool, device=dev)
+
+        out = aiter.ck_gdn_prefill_slot(
+            q, k, v, g, beta, cu, c_idx, c_off,
+            pool, state_slots, has_history,
+            checkpoint_offsets=None,
+            checkpoint_slots=None,
+            workspace=None,
+            scale=0.0,
+        )
+        torch.cuda.synchronize()
+
+        assert torch.allclose(out.float(), ref_out.float(), atol=2e-2, rtol=2e-2), f"lengths={lengths}"
+        for i in range(batch - 1):
+            assert torch.allclose(pool[slots_list[i]], ref_final[i], atol=5e-3, rtol=5e-3)
+        assert torch.equal(pool[0], torch.full_like(pool[0], 77.0)), "NULL slot 0 modified!"
+
+
+def test_ck_gdn_prefill_slot_input_validation():
+    dev = torch.device("cuda")
+    q, k, v, g, beta, cu, c_idx, c_off = _make_inputs([64], seed=404)
+    pool = torch.zeros((4, 32, 128, 128), dtype=torch.float32, device=dev)
+    state_slots = torch.tensor([1], dtype=torch.int32, device=dev)
+    has_history = torch.tensor([False], dtype=torch.bool, device=dev)
+
+    # 1. 1D g must be rejected
+    with pytest.raises(RuntimeError, match="2D"):
+        aiter.ck_gdn_prefill_slot(
+            q, k, v, g.flatten(), beta, cu, c_idx, c_off, pool, state_slots, has_history,
+        )
+
+    # 2. Empty tokens must be rejected
+    with pytest.raises(RuntimeError, match="tokens > 0"):
+        aiter.ck_gdn_prefill_slot(
+            q[:0], k[:0], v[:0], g[:0], beta[:0], cu, c_idx, c_off, pool, state_slots, has_history,
+        )
+
+    # 3. Only one of checkpoint_offsets / checkpoint_slots provided
+    with pytest.raises(RuntimeError, match="checkpoint_offsets and checkpoint_slots"):
+        aiter.ck_gdn_prefill_slot(
+            q, k, v, g, beta, cu, c_idx, c_off, pool, state_slots, has_history,
+            checkpoint_offsets=torch.tensor([0], dtype=torch.int64, device=dev),
+        )
+
+
 def test_ck_gdn_prefill_slot_hip_graph_replay():
     dev = torch.device("cuda")
     lengths = [256, 128]
@@ -130,7 +199,7 @@ def test_ck_gdn_prefill_slot_hip_graph_replay():
             pool_graph, state_slots, has_history,
             checkpoint_offsets=cp_offsets, checkpoint_slots=cp_slots, workspace=ws,
         )
-    for _ in range(10):
+    for _ in range(50):
         pool_graph.zero_()
         cg.replay()
     torch.cuda.synchronize()
@@ -141,5 +210,7 @@ def test_ck_gdn_prefill_slot_hip_graph_replay():
 
 if __name__ == "__main__":
     test_ck_gdn_prefill_slot_cold_warm_and_checkpoint()
+    test_ck_gdn_prefill_slot_short_batch_null_slot_and_no_export()
+    test_ck_gdn_prefill_slot_input_validation()
     test_ck_gdn_prefill_slot_hip_graph_replay()
     print("ALL PASS: test_ck_gdn_slot_checkpoint")

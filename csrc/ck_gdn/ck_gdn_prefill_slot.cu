@@ -131,8 +131,6 @@ void launch_prefill_slot_impl(gdn_example::PrefillArguments& args,
                               hipStream_t                    stream)
 {
     using namespace gdn_example;
-    TORCH_CHECK(use_preshuffled_state(args),
-                "ck_gdn_prefill_slot requires CK preshuffled state path (gfx936)");
 
     launch_cumsum(args, stream);
     launch_kkt_bf16(args, stream);
@@ -251,13 +249,15 @@ torch::Tensor prefill_slot(
     const int64_t tokens = q.size(0);
     const int64_t h_qk   = q.size(1);
     const int64_t h_v    = v.size(1);
+    TORCH_CHECK(tokens > 0, "ck_gdn_prefill_slot requires non-empty input (tokens > 0)");
     TORCH_CHECK(h_qk == 16 && h_v == 32 && q.size(2) == kHeadDim &&
                     k.size(0) == tokens && k.size(1) == h_qk && k.size(2) == kHeadDim &&
                     v.size(0) == tokens && v.size(2) == kHeadDim,
                 "ck_gdn_prefill_slot currently supports packed BF16 h_qk=16, h_v=32, head_dim=128");
-    TORCH_CHECK(g.size(0) == tokens && g.size(1) == h_v &&
+    TORCH_CHECK(g.dim() == 2 && beta.dim() == 2 &&
+                    g.size(0) == tokens && g.size(1) == h_v &&
                     beta.size(0) == tokens && beta.size(1) == h_v,
-                "g and beta must have shape [tokens, h_v]");
+                "g and beta must be 2D tensors with shape [tokens, h_v]");
 
     TORCH_CHECK(cu_seqlens.is_cuda() && cu_seqlens.is_contiguous() &&
                     cu_seqlens.scalar_type() == at::kLong && cu_seqlens.dim() == 1 &&
@@ -270,6 +270,7 @@ torch::Tensor prefill_slot(
                     chunk_indices.size(1) == 2,
                 "chunk_indices must be contiguous CUDA int64 [num_chunks, 2]");
     const int64_t num_chunks = chunk_indices.size(0);
+    TORCH_CHECK(num_chunks > 0, "ck_gdn_prefill_slot requires num_chunks > 0");
 
     TORCH_CHECK(chunk_offsets.is_cuda() && chunk_offsets.is_contiguous() &&
                     chunk_offsets.scalar_type() == at::kLong && chunk_offsets.dim() == 1 &&
@@ -296,8 +297,10 @@ torch::Tensor prefill_slot(
                     has_history.size(0) >= batch,
                 "has_history must be contiguous CUDA bool [batch]");
 
-    const bool export_cp = checkpoint_offsets.has_value() || checkpoint_slots.has_value();
-    TORCH_CHECK(checkpoint_offsets.has_value() == checkpoint_slots.has_value(),
+    const bool has_cp_off  = checkpoint_offsets.has_value() && checkpoint_offsets->defined();
+    const bool has_cp_slot = checkpoint_slots.has_value() && checkpoint_slots->defined();
+    const bool export_cp   = has_cp_off || has_cp_slot;
+    TORCH_CHECK(has_cp_off == has_cp_slot,
                 "checkpoint_offsets and checkpoint_slots must both be set or both be None");
     const int64_t* cp_off_ptr  = nullptr;
     const int64_t* cp_slot_ptr = nullptr;
@@ -357,7 +360,7 @@ torch::Tensor prefill_slot(
     args.head_dim      = static_cast<int>(kHeadDim);
     args.num_sequences = static_cast<int>(batch);
     args.num_chunks    = static_cast<int>(num_chunks);
-    args.scale         = scale.has_value()
+    args.scale         = (scale.has_value() && *scale != 0.0)
                              ? static_cast<float>(*scale)
                              : (1.0f / std::sqrt(static_cast<float>(kHeadDim)));
     args.state_use_g   = true;

@@ -1,5 +1,13 @@
 // Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 // SPDX-License-Identifier: MIT
+//
+// Derived from 3rdparty/composable_kernel/include/ck_tile/ops/gdn/pipeline/
+//   chunk_delta_h_wave_reg_pipeline.hpp (ChunkDeltaHWaveRegPipeline).
+// Intentional deltas vs upstream CK pipeline:
+//   1. load_state / store_final_state use transposed [V, K] layout (vv_base * kHD + kd_base)
+//      to match the direct slot state_pool layout [slots, HV, 128, 128].
+//   2. Optional template flag `ExportCheckpoint` + `(snapshot, target_chunk)` parameters to
+//      export an internal 64-token boundary FP32 checkpoint directly inside the scan loop.
 #pragma once
 #include "ck_tile/ops/gdn/gdn_numeric.hpp"
 

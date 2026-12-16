@@ -668,10 +668,10 @@ t=9008、H16/HV64 → **3621.3 us**（当时 HIPC 侧缺少同粒度入口，未
 
 | API | 作用 |
 |---|---|
-| `aiter.ck_gdn_prefill_slot(q, k, v, g, beta, state_pool, state_slots, has_initial_state, cu_seqlens, chunk_indices, chunk_offsets, checkpoint_slots=None, checkpoint_token_offsets=None, ...)` | 工作槽直读/原地更新 + 可选 64-token 边界 FP32 快照导出，返回 `out [T, HV, 128]` |
+| `aiter.ck_gdn_prefill_slot(q, k, v, g, beta, cu_seqlens, chunk_indices, chunk_offsets, state_pool, state_slots, has_history, checkpoint_offsets=None, checkpoint_slots=None, workspace=None, scale=None)` | 工作槽直读/原地更新 + 可选 64-token 边界 FP32 快照导出，返回 `out [T, HV, 128]` |
 
-- **约束与保护**：`HK=16, HV=32, K=V=128`、BF16 `q/k/v`、FP32 `g/beta/state_pool`；物理槽 `0` 固定为 NULL 保护槽（不读不写），使用 64 位行 stride 支持大显存池地址；兼容 CUDA/HIP Graph 回放。
-- **单测**：`pytest -q op_tests/test_ck_gdn_slot_checkpoint.py`（覆盖冷/热混批、64-token FP32 checkpoint 精度、Slot 0 保护及 50 轮 HIP Graph 回放）。
+- **约束与保护**：`HK=16, HV=32, K=V=128`、BF16 `q/k/v`、FP32 `g/beta/state_pool`；物理槽 `0` 固定为 NULL 保护槽（不读不写），使用 64 位行 stride 支持大显存池地址；`scale=None` 或 `0.0` 默认使用 `1/sqrt(128)`；兼容 CUDA/HIP Graph 回放。
+- **单测**：`pytest -q op_tests/test_ck_gdn_slot_checkpoint.py`（覆盖冷/热混批、短序列 `T<=256`、64-token FP32 checkpoint 精度、`Export=False`、Slot 0 保护及 50 轮 HIP Graph 回放）。
 
 ## 代码索引
 
