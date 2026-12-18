@@ -20,7 +20,7 @@ AITER 通过 PyTorch 接口封装 HIP C++、Composable Kernel（CK）、Triton �
 | [6. 量化](#quant) | 按张量、逐 token、分组量化及转置 |
 | [7. MQA](#mqa) | 连续和分页 Key 的多头加权打分 |
 | [8. FLA 与 GDN](#fla) | 分块预填充、递推解码、状态池更新 |
-| [9. KV Cache](#cache) | 缓存写入、融合位置编码与量化、生成页表 |
+| [9. KV Cache](#cache) | 生成页表、写入缓存、融合位置编码与量化、读取并反量化分页 Key |
 | [10. mHC](#mhc) | 将多路残差接入层计算，再混合层输出 |
 | [11. 采样](#sampling) | 从 logits 或归一化概率生成 token |
 | [12. 多卡通信](#comm) | 两进程初始化、拼接、求和、归约切分与资源释放 |
@@ -1693,6 +1693,7 @@ KV Cache 保存历史 token 的 Key 和 Value，供后续注意力计算复用�
 | 根据请求长度和物理槽位映射生成页表 | 9.1 `fused_metadata_kernel_general` |
 | 已有 K 和 V，按槽位写入分页缓存 | 9.2 `reshape_and_cache` |
 | 已有拼接的 QKV，希望一次完成 Q/K 归一化、位置编码和缓存写入 | 9.3 的 RoPE 或三维 MRoPE 融合接口 |
+| 按物理槽位从 DSV4 滑动窗口和额外缓存中读取 Key，转为 BF16 并生成紧凑索引 | 9.4 `dsv4_gather_upconvert_compact_k_cache_paged` |
 
 ### 9.1 `fused_metadata_kernel_general` 生成页表
 
@@ -1864,6 +1865,87 @@ q1, k1 = run(False)
 q3, k3 = run(True)
 torch.testing.assert_close(q1, q3)
 torch.testing.assert_close(k1, k3)
+```
+
+### 9.4 `dsv4_gather_upconvert_compact_k_cache_paged` 读取并反量化分页 Key
+
+#### 功能描述
+
+`aiter.dsv4_gather_upconvert_compact_k_cache_paged` 按物理槽位号读取 DSV4 的两份分页 Key 缓存。每个查询的结果按顺序拼接滑动窗口（SWA）和额外缓存中的 Key。每个 Key 的前 448 维（NoPE）从 FP8 分组反量化为 BF16，后 64 维（RoPE）直接复制 BF16 数据。
+
+相邻查询的滑动窗口可能重叠。启用组内复用后，命中的位置只写入指向组内首个查询的索引，**不会写入当前查询对应的 `out` 行**。读取时按有效长度截取 `compact_indices`，再用其中的行号访问 `out.view(-1, 512)`。
+
+#### 参数说明
+
+`Q` 是查询数，`Ka` 和 `Kb` 分别是两份索引表的列数，`K = Ka + Kb`。`Q*K` 和每份缓存的总槽位数均须在 INT32 范围内。所有张量放在同一设备上，索引、长度和输出均连续。为各输出单独分配缓冲区。当前支持 `gfx936` 和 `gfx938`。
+
+| 参数 | 类型与默认值 | 说明 |
+|---|---|---|
+| `swa_cache` | UINT8 `[Na, 256, 1, 584]` | 滑动窗口缓存，共 `Na` 页，每页固定 256 个槽位。 |
+| `swa_indices, swa_lengths` | INT32 `[Q, Ka]` 和 `[Q]` | 每行前 `swa_lengths[q]` 个槽位号参与读取，长度应在 `[0, Ka]` 内。 |
+| `extra_cache` | UINT8 `[Nb, P, 1, 584]` | 额外缓存，共 `Nb` 页，每页 `P` 个槽位。 |
+| `extra_indices, extra_lengths` | INT32 `[Q, Kb]` 和 `[Q]` | 每行前 `extra_lengths[q]` 个槽位号参与读取，长度应在 `[0, Kb]` 内。 |
+| `out` | BF16 `[Q, K, 1, 512]` | 存放转换后的 Key。额外缓存的起始列由该查询的 SWA 有效长度决定。 |
+| `compact_indices` | INT32 `[Q, 1, K]` | 每个 Key 在 `out.view(-1, 512)` 中的行号。未复用时，第 `q` 个查询的有效列 `c` 对应 `q*K+c`。 |
+| `extra_page_size` | 整数 | 与 `extra_cache` 的页大小 `P` 一致，可取 2、64、128 或 256。 |
+| `reuse_group` | `int = 1` | `1` 表示各查询独立读取。`5` 按同列匹配，`6` 按偏移列匹配。若 `Q*K > 0`，`Q` 须为组大小的整数倍，只有 `6` 要求 `Ka >= 5`。 |
+| `out_lengths` | 可选 INT32 `[Q]`，默认 `None` | 写入 `swa_lengths + extra_lengths`，不能与任一输入长度张量重叠。 |
+| 返回值 | `None` | 原地写入 `out`、`compact_indices` 和可选的 `out_lengths`。 |
+
+**页内布局**　每页有 `S` 个槽位，先连续存放全部 `S*576` 字节的 Key 数据，再存放全部 `S*8` 字节的缩放信息。每个 Key 包含 448 字节 FP8 E4M3FN 和 128 字节 BF16。每 64 个 FP8 元素共用一个 UE8M0 缩放因子，每个槽位共 7 个因子和 1 个填充字节。缓存的后三维步长为 `(584, 584, 1)`，页步长至少为 `S*584` 字节。
+
+**复用与边界**　每组由 `reuse_group` 个连续查询组成。令 `m = q % reuse_group`，组内首个查询为 `q-m`。后续查询只与首个查询比较 SWA 槽位号，额外缓存始终独立读取。
+
+- `reuse_group=5` 时，列 `c` 只与首个查询的同一列 `c` 比较，适用于多个查询共享相同起点的前缀。
+- `reuse_group=6` 时，列 `c` 与首个查询的列 `(c+m) % Ka` 比较，适用于窗口逐行右移一个槽位的情况。
+
+两列都在各自有效范围内且指向同一个有效槽位时，复用首个查询的输出行。否则按当前查询的索引独立读取。
+
+读取时将两份长度分别限制在 `[0, Ka]` 和 `[0, Kb]` 内，`out_lengths` 仍按原始长度做 INT32 加法。有效范围内的槽位号为负或越界时，对应的 Key 清零，索引仍指向自身。尾部填充位置的 Key 和索引都置零。行号 0 也可能指向有效的 Key，因此要用长度区分填充位置。
+
+#### 调用示例
+
+首个查询读取 SWA 槽位 0 到 5，后续查询每次将窗口起点右移一个槽位，终点保持不变。每个查询再从额外缓存读取槽位 1。以 `q=1` 为例，前 5 个 Key 复用首个查询的输出行 1 到 5，额外 Key 写入行 `1*8+5=13`，最后两列为填充。
+
+```python
+import torch
+import aiter
+
+device = "cuda"
+Q, Ka, Kb, P = 6, 6, 2, 2
+K = Ka + Kb
+
+def make_page(size, scale_byte):
+    raw = torch.zeros(size * 584, device=device, dtype=torch.uint8)
+    data = raw[:size * 576].view(size, 576)
+    data[:, :448] = 0x38  # FP8 E4M3FN 的 1.0
+    rope = data[:, 448:].view(torch.bfloat16)
+    rope.copy_(torch.arange(size, device=device)[:, None])  # 用槽位号标记 RoPE
+    raw[size * 576:].view(size, 8)[:, :7] = scale_byte
+    return raw.view(1, size, 1, 584)
+
+swa_cache = make_page(256, 127)  # 缩放因子为 1
+extra_cache = make_page(P, 128)  # 缩放因子为 2
+q = torch.arange(Q, device=device, dtype=torch.int32)
+swa_indices = q[:, None] + torch.arange(Ka, device=device, dtype=torch.int32)
+swa_lengths = Ka - q
+extra_indices = torch.tensor([[1, 0]] * Q, device=device, dtype=torch.int32)
+extra_lengths = torch.ones_like(q)
+out = torch.empty(Q, K, 1, 512, device=device, dtype=torch.bfloat16)
+compact_indices = torch.empty(Q, 1, K, device=device, dtype=torch.int32)
+out_lengths = torch.empty_like(q)
+
+aiter.dsv4_gather_upconvert_compact_k_cache_paged(
+    swa_cache, swa_indices, swa_lengths, extra_cache, extra_indices, extra_lengths,
+    out, compact_indices, extra_page_size=P, reuse_group=6, out_lengths=out_lengths,
+)
+assert out_lengths.tolist() == [7, 6, 5, 4, 3, 2]
+assert compact_indices[1, 0].tolist() == [1, 2, 3, 4, 5, 13, 0, 0]
+
+ids = compact_indices[1, 0, :out_lengths[1].item()]
+keys = out.view(-1, 512)[ids.long()]
+assert keys[:, 0].tolist() == [1, 1, 1, 1, 1, 2]    # NoPE 反量化结果
+assert keys[:, 448].tolist() == [1, 2, 3, 4, 5, 1]  # RoPE 中的槽位号
 ```
 
 <a id="mhc"></a>
