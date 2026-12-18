@@ -649,3 +649,92 @@ def chunk_gated_delta_rule_fwd_sglang(
         transpose_state_layout,
         kernel_cfg,
     )
+
+
+@compile_ops("module_gdn_conv_ssm_mtp", fc_name="fused_gdn_conv_ssm_mtp_decode")
+def _fused_gdn_conv_ssm_mtp_decode(
+    raw_qkv: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_bias: Optional[torch.Tensor],
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: Optional[torch.Tensor],
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    num_accepted_tokens: Optional[torch.Tensor],
+    ssm_state: torch.Tensor,
+    output_gate: torch.Tensor,
+    norm_weight: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    max_query_len: int = 4,
+    apply_silu: bool = True,
+    use_sigmoid_gate: bool = False,
+    scale: float = 0.0,
+    norm_eps: float = 1e-6,
+    out: Optional[torch.Tensor] = None,
+    ws_q_norm: Optional[torch.Tensor] = None,
+    ws_k_norm: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    ...
+
+
+def fused_gdn_conv_ssm_mtp_decode(
+    raw_qkv: torch.Tensor,
+    conv_state: torch.Tensor,
+    conv_weight: torch.Tensor,
+    conv_bias: Optional[torch.Tensor],
+    a: torch.Tensor,
+    b: torch.Tensor,
+    a_log: torch.Tensor,
+    dt_bias: Optional[torch.Tensor],
+    state_indices: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    num_accepted_tokens: Optional[torch.Tensor],
+    ssm_state: torch.Tensor,
+    output_gate: torch.Tensor,
+    norm_weight: torch.Tensor,
+    num_k_heads: int,
+    num_v_heads: int,
+    max_query_len: int = 4,
+    apply_silu: bool = True,
+    use_sigmoid_gate: bool = False,
+    scale: float = 0.0,
+    norm_eps: float = 1e-6,
+    out: Optional[torch.Tensor] = None,
+    ws_q_norm: Optional[torch.Tensor] = None,
+    ws_k_norm: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Fused pure-HIP NT float4 MTP GDN decode (conv1d + SiLU + L2Norm + SSM + RMSNormGated).
+
+    Updates ``conv_state`` and ``ssm_state`` in place (slot 0 is NULL) and returns
+    ``out`` with shape ``[L, num_v_heads, 128]``.
+    """
+    return _fused_gdn_conv_ssm_mtp_decode(
+        raw_qkv,
+        conv_state,
+        conv_weight,
+        conv_bias,
+        a,
+        b,
+        a_log,
+        dt_bias,
+        state_indices,
+        cu_seqlens,
+        num_accepted_tokens,
+        ssm_state,
+        output_gate,
+        norm_weight,
+        num_k_heads,
+        num_v_heads,
+        max_query_len=max_query_len,
+        apply_silu=apply_silu,
+        use_sigmoid_gate=use_sigmoid_gate,
+        scale=scale,
+        norm_eps=norm_eps,
+        out=out,
+        ws_q_norm=ws_q_norm,
+        ws_k_norm=ws_k_norm,
+    )
