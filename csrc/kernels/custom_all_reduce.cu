@@ -452,6 +452,9 @@ int64_t allocate_meta_buffer(int64_t size, int64_t transport)
     hipError_t err = hipExtMallocWithFlags((void**)&buffer, size, hipDeviceMallocUncached);
     if(err != hipSuccess)
     {
+        // HIP 7 retains this handled error across a successful fallback. Consume
+        // it here so the next kernel launch check cannot report it as a failure.
+        (void)hipGetLastError();
         if(transport == static_cast<int64_t>(ARTransport::Fabric))
         {
 #ifdef AITER_ENABLE_SUPERNODE_AR

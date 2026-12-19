@@ -135,7 +135,9 @@ optest --op_name aiter --test_mode all --test_dir "$PWD"
 ## Aoubt the environment variable
 1. 'AITER_LOG_MORE': log more info about aiter internal process,params, etc.
 2. 'AITER_LOG_OP_PARAM': log the params for special interface, such as 'aiter_moe'.
-3. `AITER_CODE_OBJECT_VERSION`: optional HIP code-object version (`4`, `5`, or `6`). It is also propagated to CK subprocesses and participates in the JIT cache key. The default is unset so existing ROCm environments keep their compiler default. The tested ROCm 7.2/gfx92a environment requires `AITER_CODE_OBJECT_VERSION=5`; this is an environment workaround, not a claim that the default/COV6 loader path is supported.
+3. `AITER_CODE_OBJECT_VERSION` selects HIP code-object version `4`, `5`, or `6`. The compatibility alias `CK_CODE_OBJECT_VERSION` must agree if both are set. With both unset, AITER uses version `5` for aicc on DTK 26.10 and later to support older loaders. Other compilers, including a separately selected hipcc, keep their defaults. The selected version applies to the module's HIP compilation and its CK generators.
+
+   Existing extensions can be imported without rebuilding. When upgrading from a v6 build or changing the version, use a fresh `AITER_JIT_DIR` or set `AITER_REBUILD=1` before starting a new process for a one-time rebuild. Rebuild precompiled wheels from a clean build directory before distribution.
 
 
 ## Run operators supported by aiter
