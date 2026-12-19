@@ -374,14 +374,8 @@ def validate_and_update_archs():
     return resolved
 
 
-def get_code_object_version() -> Optional[str]:
-    """Return the explicitly requested HIP code-object version, if any.
-
-    AITER_CODE_OBJECT_VERSION is the public AITER entry point.  The CK variable
-    is accepted as a compatibility alias so AITER JIT and CK subprocesses can
-    share one value.  No default is imposed: older ROCm environments keep their
-    existing compiler/runtime behavior unless the user opts in.
-    """
+def get_code_object_version(*, use_aicc: bool = False) -> Optional[str]:
+    """Resolve one module's HIP code-object version without changing the environment."""
     aiter_cov = os.getenv("AITER_CODE_OBJECT_VERSION", "").strip()
     ck_cov = os.getenv("CK_CODE_OBJECT_VERSION", "").strip()
     if aiter_cov and ck_cov and aiter_cov != ck_cov:
@@ -392,6 +386,10 @@ def get_code_object_version() -> Optional[str]:
 
     cov = aiter_cov or ck_cov
     if not cov:
+        # DTK 26.10 aicc emits v6, which older loaders may reject (HIP 209).
+        # The same installation can also provide a separate, older hipcc.
+        if use_aicc and (get_dtk_version() or (0, 0)) >= (26, 10):
+            return "5"
         return None
     if cov not in {"4", "5", "6"}:
         raise ValueError(
@@ -399,11 +397,6 @@ def get_code_object_version() -> Optional[str]:
             f"got {cov!r}"
         )
 
-    # Blob generators and third-party build subprocesses inherit the same
-    # canonical value.  The resulting compiler flag is also part of the JIT
-    # build arguments, so changing COV invalidates the extension cache key.
-    os.environ["AITER_CODE_OBJECT_VERSION"] = cov
-    os.environ["CK_CODE_OBJECT_VERSION"] = cov
     return cov
 
 
@@ -892,7 +885,9 @@ def build_module(
             # Tile's device-side numeric limits and software conversion in
             # the same format as the public Torch dtype.
             flags_hip.append("-DCK_TILE_USE_OCP_FP8=1")
-        code_object_version = get_code_object_version()
+        code_object_version = get_code_object_version(
+            use_aicc=module_hipcc is None and _aicc_available()
+        )
         if code_object_version is not None:
             flags_hip.append(f"-mcode-object-version={code_object_version}")
             logger.info(
@@ -915,7 +910,9 @@ def build_module(
         for flag_hip in flags_hip:
             if hip_flag_checker(flag_hip, tuple(archs), module_hipcc):
                 checked_flags_hip.append(flag_hip)
-            elif flag_hip.startswith("--offload-arch=") or "-Xarch_" in flag_hip:
+            elif flag_hip.startswith(
+                ("--offload-arch=", "-mcode-object-version=")
+            ) or "-Xarch_" in flag_hip:
                 raise RuntimeError(
                     "required GPU target/compiler flag is not supported: "
                     f"{hcu_sanitize_display(flag_hip)}"
@@ -933,7 +930,13 @@ def build_module(
                 if AITER_LOG_MORE:
                     logger.info(f"exec_blob ---> {PY} {blob_gen_cmd.format(blob_dir)}")
                 command = [PY, *shlex.split(blob_gen_cmd.format(shlex.quote(blob_dir)))]
-                subprocess.run(command, check=True)
+                # Concurrent prebuilds may use different compilers. Only this
+                # generator and its CK children should inherit the module's COV.
+                env = os.environ.copy()
+                if code_object_version is not None:
+                    env["AITER_CODE_OBJECT_VERSION"] = code_object_version
+                    env["CK_CODE_OBJECT_VERSION"] = code_object_version
+                subprocess.run(command, check=True, env=env)
                 sources += rename_cpp_to_cu([blob_dir], src_dir, hipify, recursive=True)
             return sources
 
