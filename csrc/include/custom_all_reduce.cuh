@@ -40,6 +40,31 @@
 #define AITER_CAR_ENABLE_GFX92A_STAGING_PUBLISH 0
 #endif
 
+namespace aiter_car_detail {
+// A failed kernel launch (for example hipErrorNoBinaryForGpu when the
+// code-object version does not match the installed driver) leaves the output
+// buffer untouched, so returning normally would hand stale memory back to the
+// caller. Surface the launch failure as an exception instead.
+inline void check_hip(hipError_t err, const char* operation, const char* file, int line)
+{
+    if(err != hipSuccess) [[unlikely]]
+    {
+        throw std::runtime_error(std::string("custom allreduce ") + operation + " failed at " +
+                                 file + ":" + std::to_string(line) + " (HIP " +
+                                 std::to_string(static_cast<int>(err)) + "): " +
+                                 hipGetErrorString(err));
+    }
+}
+} // namespace aiter_car_detail
+
+// For `<<<>>>` launches, whose syntax has no return value.
+#define AITER_CAR_CHECK_LAUNCH() \
+    aiter_car_detail::check_hip(hipGetLastError(), "kernel launch", __FILE__, __LINE__)
+
+// For HIP APIs that return hipError_t directly.
+#define AITER_CAR_CHECK_HIP(call) \
+    aiter_car_detail::check_hip((call), #call, __FILE__, __LINE__)
+
 #if defined(DTK_ENV) && defined(AITER_DTK_VERSION_MAJOR) &&                              \
     defined(AITER_DTK_VERSION_MINOR) &&                                                  \
     ((AITER_DTK_VERSION_MAJOR > 26) ||                                                   \
@@ -2497,6 +2522,7 @@ void allreduce_fusion_kernel_1stage_per_group_launcher(
                                          output, weight, scale_out,
                                          size, hidden_dim, group_size, eps,
                                          bf16_output);
+        AITER_CAR_CHECK_LAUNCH();
     };
     if(transpose_scale)
         launch(std::true_type{});
@@ -2600,6 +2626,7 @@ void allreduce_fusion_kernel_1stage_mxfp4_launcher(
                                      output, weight, scale_out,
                                      size, hidden_dim, eps,
                                      bf16_output);
+    AITER_CAR_CHECK_LAUNCH();
 }
 
 // 2-stage variant of the MXFP4 fused AR+RMSNorm+quant kernel.
@@ -2741,6 +2768,7 @@ void allreduce_fusion_kernel_2stage_mxfp4_launcher(
             _dp, sg, self_sg, rank,
             residual_inp, residual_out, output, weight, scale_out,
             size, hidden_dim, eps, bf16_output);
+    AITER_CAR_CHECK_LAUNCH();
 }
 
 template <typename T, typename OutT, int NGPUS, bool GEMMA_NORM = false>
@@ -2786,6 +2814,7 @@ void allreduce_fusion_kernel_1stage_launcher(RankData* _dp,
                                                     out_hidden_dim,
                                                     eps,
                                                     bf16_output);
+    AITER_CAR_CHECK_LAUNCH();
 }
 
 template <typename T, int PACK_SIZE>
@@ -3137,6 +3166,7 @@ void qknorm_allreduce_fusion_kernel_2stage_launcher(RankData* _dp,
                                                     position_ids,
                                                     head_dim,
                                                     rotary_dim, cache_positions);
+    AITER_CAR_CHECK_LAUNCH();
 }
 
 template <typename T, typename OutT, int ngpus, bool GEMMA_NORM = false>
@@ -3273,6 +3303,7 @@ void allreduce_fusion_kernel_2stage_launcher(RankData* _dp,
                                                             hidden_dim,
                                                             eps,
                                                             bf16_output);
+    AITER_CAR_CHECK_LAUNCH();
 }
 
 // Per-group quant variant of the 2-stage kernel.
@@ -3387,6 +3418,7 @@ void allreduce_fusion_kernel_2stage_per_group_launcher(
                 _dp, sg, self_sg, rank,
                 residual_inp, residual_out, output, weight, scale_out,
                 size, hidden_dim, group_size, eps, bf16_output);
+        AITER_CAR_CHECK_LAUNCH();
     };
     if(transpose_scale)
         launch(std::true_type{});
@@ -3510,14 +3542,17 @@ void allreduce_fusion_kernel_split_per_group_launcher(RankData* _dp,
     case 8:
         reduce_scatter_cross_device_store<T, 8>
             <<<grid, block, 0, stream>>>(_dp, sg, self_sg, rank, m, hidden_dim, hidden_dim);
+        AITER_CAR_CHECK_LAUNCH();
         break;
     case 4:
         reduce_scatter_cross_device_store<T, 4>
             <<<grid, block, 0, stream>>>(_dp, sg, self_sg, rank, m, hidden_dim, hidden_dim);
+        AITER_CAR_CHECK_LAUNCH();
         break;
     case 2:
         reduce_scatter_cross_device_store<T, 2>
             <<<grid, block, 0, stream>>>(_dp, sg, self_sg, rank, m, hidden_dim, hidden_dim);
+        AITER_CAR_CHECK_LAUNCH();
         break;
     default:
         throw std::runtime_error("unsupported NGPUS=" + std::to_string(NGPUS));
@@ -3534,6 +3569,7 @@ void allreduce_fusion_kernel_split_per_group_launcher(RankData* _dp,
             <<<numBlocks, threadsPerBlock, 0, stream>>>(
                 sg, rank, residual_inp, residual_out, output, weight, scale_out,
                 size, hidden_dim, group_size, eps, bf16_output);
+        AITER_CAR_CHECK_LAUNCH();
     };
     if(transpose_scale)
         launch(std::true_type{});
@@ -3567,14 +3603,17 @@ void allreduce_fusion_kernel_split_launcher(RankData* _dp,
     case 8:
         reduce_scatter_cross_device_store<T, 8>
             <<<grid, block, 0, stream>>>(_dp, sg, self_sg, rank, m, hidden_dim, hidden_dim);
+        AITER_CAR_CHECK_LAUNCH();
         break;
     case 4:
         reduce_scatter_cross_device_store<T, 4>
             <<<grid, block, 0, stream>>>(_dp, sg, self_sg, rank, m, hidden_dim, hidden_dim);
+        AITER_CAR_CHECK_LAUNCH();
         break;
     case 2:
         reduce_scatter_cross_device_store<T, 2>
             <<<grid, block, 0, stream>>>(_dp, sg, self_sg, rank, m, hidden_dim, hidden_dim);
+        AITER_CAR_CHECK_LAUNCH();
         break;
     default: throw std::runtime_error("fused allreduce rmsnorm: unsupported NGPUS=" + std::to_string(NGPUS));
     }
@@ -3588,6 +3627,7 @@ void allreduce_fusion_kernel_split_launcher(RankData* _dp,
         <<<numBlocks, threadsPerBlock, 0, stream>>>(
             sg, rank, residual_inp, residual_out, output, weight, scale_out, size, hidden_dim, eps,
             bf16_output);
+    AITER_CAR_CHECK_LAUNCH();
 }
 
 
@@ -3615,14 +3655,17 @@ void allreduce_mhc_post_split_launcher(RankData* _dp,
     case 8:
         reduce_scatter_cross_device_store<T, 8><<<grid, block, 0, stream>>>(
             _dp, sg, self_sg, rank, m, hidden_size, input_hidden_dim);
+        AITER_CAR_CHECK_LAUNCH();
         break;
     case 4:
         reduce_scatter_cross_device_store<T, 4><<<grid, block, 0, stream>>>(
             _dp, sg, self_sg, rank, m, hidden_size, input_hidden_dim);
+        AITER_CAR_CHECK_LAUNCH();
         break;
     case 2:
         reduce_scatter_cross_device_store<T, 2><<<grid, block, 0, stream>>>(
             _dp, sg, self_sg, rank, m, hidden_size, input_hidden_dim);
+        AITER_CAR_CHECK_LAUNCH();
         break;
     default:
         throw std::runtime_error("AR+MHC post split epilogue: unsupported NGPUS=" +
@@ -4191,6 +4234,7 @@ class CustomAllreduce
     case ngpus: {                                                                   \
         allReduceQuantFp8<T, quant_scale, pack_size, ngpus>                         \
             <<<grid, block, 0, stream>>>(ptrs, sg_, self_sg_, output, rank_, size); \
+        AITER_CAR_CHECK_LAUNCH();                                                   \
         return;                                                                     \
     }                                                                               \
     } while(0)
@@ -4276,6 +4320,7 @@ class CustomAllreduce
                         if(ll) ar_ll_hcu<T,N><<<kHcuLLBlocks,256,0,stream>>>(sg_,ll_scratch_offset_,ll_epochs_,input,output,rank_,size); \
                         else if(bytes <= 256*1024) ar_ll128_hcu<T,N,256><<<kHcuLLBlocks,256,0,stream>>>(sg_,ll_scratch_offset_,hcu_ll128_slot(N),ll_epochs_+kHcuLLBlocks,input,output,rank_,size); \
                         else ar_ll128_hcu<T,N,512><<<kHcuLLBlocks,512,0,stream>>>(sg_,ll_scratch_offset_,hcu_ll128_slot(N),ll_epochs_+kHcuLLBlocks,input,output,rank_,size); \
+                        AITER_CAR_CHECK_LAUNCH(); \
                         break;
                     switch(world_size_) { HCU_LL_CASE(2) HCU_LL_CASE(4) HCU_LL_CASE(8) }
 #undef HCU_LL_CASE
@@ -4395,12 +4440,12 @@ class CustomAllreduce
             void* _args[] = {&input_ptrs, &output_ptrs, &sg_, &self_sg_,          \
                              &output, &rank_, &size};                              \
             if(is_broadcast_reg_outptr)                                            \
-                HIP_CALL(hipExtLaunchKernel(                                       \
+                AITER_CAR_CHECK_HIP(hipExtLaunchKernel(                            \
                     reinterpret_cast<void*>(name<T, ngpus, true __VA_OPT__(,) __VA_ARGS__>),                 \
                     dim3(blocks), dim3(threads), _args, 0, stream, nullptr,         \
                     nullptr, hipExtAddAcquireSystemScope));                        \
             else                                                                   \
-                HIP_CALL(hipExtLaunchKernel(                                       \
+                AITER_CAR_CHECK_HIP(hipExtLaunchKernel(                            \
                     reinterpret_cast<void*>(name<T, ngpus, false __VA_OPT__(,) __VA_ARGS__>),                \
                     dim3(blocks), dim3(threads), _args, 0, stream, nullptr,         \
                     nullptr, hipExtAddAcquireSystemScope));                        \
@@ -4408,11 +4453,17 @@ class CustomAllreduce
         else                                                                       \
         {                                                                          \
             if(is_broadcast_reg_outptr)                                            \
+            {                                                                      \
                 name<T, ngpus, true __VA_OPT__(,) __VA_ARGS__><<<blocks, threads, 0, stream>>>(              \
                     input_ptrs, output_ptrs, sg_, self_sg_, output, rank_, size);  \
+                AITER_CAR_CHECK_LAUNCH();                                          \
+            }                                                                      \
             else                                                                   \
+            {                                                                      \
                 name<T, ngpus, false __VA_OPT__(,) __VA_ARGS__><<<blocks, threads, 0, stream>>>(             \
                     input_ptrs, output_ptrs, sg_, self_sg_, output, rank_, size);  \
+                AITER_CAR_CHECK_LAUNCH();                                          \
+            }                                                                      \
         }                                                                          \
     } while(0)
 #else
@@ -4420,11 +4471,17 @@ class CustomAllreduce
     do                                                                             \
     {                                                                              \
         if(is_broadcast_reg_outptr)                                                \
+        {                                                                          \
             name<T, ngpus, true __VA_OPT__(,) __VA_ARGS__><<<blocks, threads, 0, stream>>>(                  \
                 input_ptrs, output_ptrs, sg_, self_sg_, output, rank_, size);      \
+            AITER_CAR_CHECK_LAUNCH();                                              \
+        }                                                                          \
         else                                                                       \
+        {                                                                          \
             name<T, ngpus, false __VA_OPT__(,) __VA_ARGS__><<<blocks, threads, 0, stream>>>(                 \
                 input_ptrs, output_ptrs, sg_, self_sg_, output, rank_, size);      \
+            AITER_CAR_CHECK_LAUNCH();                                              \
+        }                                                                          \
     } while(0)
 #endif
 #else
@@ -4437,17 +4494,19 @@ class CustomAllreduce
                          &output, &rank_, &size};                                  \
         if(is_broadcast_reg_outptr)                                                \
         {                                                                          \
-            hipExtLaunchKernel(reinterpret_cast<void*>(name<T, ngpus, true __VA_OPT__(,) __VA_ARGS__>),      \
-                               dim3(blocks), dim3(threads), _args,                 \
-                               0, stream, nullptr, nullptr,                        \
-                               hipExtAddAcquireSystemScope);                       \
+            AITER_CAR_CHECK_HIP(hipExtLaunchKernel(                                \
+                reinterpret_cast<void*>(name<T, ngpus, true __VA_OPT__(,) __VA_ARGS__>),      \
+                dim3(blocks), dim3(threads), _args,                                \
+                0, stream, nullptr, nullptr,                                       \
+                hipExtAddAcquireSystemScope));                                     \
         }                                                                          \
         else                                                                       \
         {                                                                          \
-            hipExtLaunchKernel(reinterpret_cast<void*>(name<T, ngpus, false __VA_OPT__(,) __VA_ARGS__>),     \
-                               dim3(blocks), dim3(threads), _args,                 \
-                               0, stream, nullptr, nullptr,                        \
-                               hipExtAddAcquireSystemScope);                       \
+            AITER_CAR_CHECK_HIP(hipExtLaunchKernel(                                \
+                reinterpret_cast<void*>(name<T, ngpus, false __VA_OPT__(,) __VA_ARGS__>),     \
+                dim3(blocks), dim3(threads), _args,                                \
+                0, stream, nullptr, nullptr,                                       \
+                hipExtAddAcquireSystemScope));                                     \
         }                                                                          \
     } while(0)
 #endif
@@ -4895,16 +4954,19 @@ void dispatchFusedAllReduceRMSNorm(hipStream_t stream,
         MAYBE_DISPATCH_1S_KERNEL(8);
         reduce_scatter_cross_device_store<T, 8>
             <<<grid, block, 0, stream>>>(ptrs, sg_, self_sg_, rank_, m, n, input_hidden_dim);
+        AITER_CAR_CHECK_LAUNCH();
         break;
     case 4:
         MAYBE_DISPATCH_1S_KERNEL(4);
         reduce_scatter_cross_device_store<T, 4>
             <<<grid, block, 0, stream>>>(ptrs, sg_, self_sg_, rank_, m, n, input_hidden_dim);
+        AITER_CAR_CHECK_LAUNCH();
         break;
     case 2:
         MAYBE_DISPATCH_1S_KERNEL(2);
         reduce_scatter_cross_device_store<T, 2>
             <<<grid, block, 0, stream>>>(ptrs, sg_, self_sg_, rank_, m, n, input_hidden_dim);
+        AITER_CAR_CHECK_LAUNCH();
         break;
     default: throw std::runtime_error("fused allreduce rmsnorm: unsupported world_size=" + std::to_string(world_size_));
     }
@@ -4915,7 +4977,8 @@ void dispatchFusedAllReduceRMSNorm(hipStream_t stream,
     int n_bytes  = n * sizeof(T);
     auto setGrid = [&](int naive_grid_size, const void* kernel_ptr) {
         int occupancy;
-        hipOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, kernel_ptr, block.x, 0);
+        AITER_CAR_CHECK_HIP(
+            hipOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, kernel_ptr, block.x, 0));
         grid.x = naive_grid_size < num_cu * occupancy ? naive_grid_size : num_cu * occupancy;
     };
 
@@ -4928,6 +4991,7 @@ void dispatchFusedAllReduceRMSNorm(hipStream_t stream,
             setGrid(naive_grid_size, kernel_ptr);                                      \
             gemma_template_kernel<<<grid, block, 0, stream>>>(                         \
                 sg_, residual_inp, residual_out, output, weight, eps, rank_, m, n, out_n); \
+            AITER_CAR_CHECK_LAUNCH();                                                  \
         }                                                                              \
         else                                                                           \
         {                                                                              \
@@ -4935,6 +4999,7 @@ void dispatchFusedAllReduceRMSNorm(hipStream_t stream,
             setGrid(naive_grid_size, kernel_ptr);                                      \
             template_kernel<<<grid, block, 0, stream>>>(                               \
                 sg_, residual_inp, residual_out, output, weight, eps, rank_, m, n, out_n); \
+            AITER_CAR_CHECK_LAUNCH();                                                  \
         }                                                                              \
     } while(0)
 
@@ -4947,6 +5012,7 @@ void dispatchFusedAllReduceRMSNorm(hipStream_t stream,
             setGrid(naive_grid_size, kernel_ptr);                               \
             gemma_template_kernel<<<grid, block, 0, stream>>>(                  \
                 sg_, residual_inp, residual_out, output, weight, eps, rank_, m, n); \
+            AITER_CAR_CHECK_LAUNCH();                                           \
         }                                                                       \
         else                                                                    \
         {                                                                       \
@@ -4954,6 +5020,7 @@ void dispatchFusedAllReduceRMSNorm(hipStream_t stream,
             setGrid(naive_grid_size, kernel_ptr);                               \
             template_kernel<<<grid, block, 0, stream>>>(                        \
                 sg_, residual_inp, residual_out, output, weight, eps, rank_, m, n); \
+            AITER_CAR_CHECK_LAUNCH();                                           \
         }                                                                       \
     } while(0)
 
@@ -5515,11 +5582,15 @@ void dispatchAllReduceMhcPost1Stage(hipStream_t stream,
     dim3 grid(std::min(m, kMaxBlocks));
 
 #define DISPATCH_AR_MHC_POST_IMPL(NGPUS, TWO_WAY)                               \
-    allreduce_mhc_post_large_m_kernel<T, NGPUS, 4, TWO_WAY>                     \
-        <<<grid, block, 0, stream>>>(ptrs, sg_, self_sg_, rank_, next_residual, \
-                                     residual, post_layer_mix, comb_res_mix, m, \
-                                     input_hidden_dim, hidden_size,             \
-                                     residual_stride)
+    do                                                                          \
+    {                                                                           \
+        allreduce_mhc_post_large_m_kernel<T, NGPUS, 4, TWO_WAY>                 \
+            <<<grid, block, 0, stream>>>(ptrs, sg_, self_sg_, rank_, next_residual, \
+                                         residual, post_layer_mix, comb_res_mix, m, \
+                                         input_hidden_dim, hidden_size,             \
+                                         residual_stride);                          \
+        AITER_CAR_CHECK_LAUNCH();                                               \
+    } while(0)
 
 #define DISPATCH_AR_MHC_POST(NGPUS)                                             \
     do {                                                                        \
@@ -5613,3 +5684,6 @@ void dispatchAllReduceMhcPostSplit(hipStream_t stream,
  half *, int, int, int);
 */
 } // namespace aiter
+
+#undef AITER_CAR_CHECK_LAUNCH
+#undef AITER_CAR_CHECK_HIP
