@@ -14,7 +14,8 @@
 #                       `main`, so a fork cannot alter the pipeline it is
 #                       tested with, and no "approve and run" click is needed -
 #                       the label *is* the approval. `cleanup-label` removes it
-#                       again once the run is over.
+#                       again once the run is over. `closed` and the hourly
+#                       schedule drive the /ci_public staging cleanup.
 #
 # A `pull_request` run is also created for fork pull requests; every job skips
 # unless the head branch lives in this repository, so those runs consume
@@ -40,15 +41,20 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
   pull_request_target:
     branches: [main]
-    types: [labeled]
+    types: [labeled, closed]
+  schedule:
+    - cron: '23 * * * *'
   workflow_dispatch:
 
 permissions:
   contents: read
+  pull-requests: read
+  checks: read
 
 # A newer commit, or a newer approval, makes the in-flight run obsolete.
+# Unrelated label/close events must not cancel an approved run.
 concurrency:
-  group: aiter-ci-${{ github.event.pull_request.number || github.ref }}
+  group: aiter-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name == 'pull_request_target' && github.event.label.name || github.event_name }}
   cancel-in-progress: true
 
 jobs:
@@ -65,10 +71,18 @@ jobs:
       (github.event_name == 'pull_request' &&
        github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: hygon-cpu
-    timeout-minutes: 5
+    timeout-minutes: 20
     outputs:
       run_ci: ${{ steps.decide.outputs.run_ci }}
+      source_sha: ${{ steps.source.outputs.sha }}
     steps:
+      - name: Check out trusted base for PR merge resolution
+        if: github.event_name == 'pull_request_target'
+        uses: actions/checkout@v4.4.0
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          persist-credentials: false
+
       - name: Decide whether this event may run CI
         id: decide
         shell: bash
@@ -138,14 +152,36 @@ jobs:
           echo "AITER CI requested: ${run_ci} (event=${EVENT_NAME}, action=${EVENT_ACTION}, actor=${ACTOR}, same_repo=${IS_SAME_REPO})"
           echo "run_ci=${run_ci}" >> "${GITHUB_OUTPUT}"
 
+      - name: Resolve the source commit
+        id: source
+        if: steps.decide.outputs.run_ci == 'true'
+        shell: bash
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          APPROVED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          sha="${GITHUB_SHA}"
+          if [[ "${GITHUB_EVENT_NAME}" == pull_request_target ]]; then
+            # Read the merge object without checking out or running PR code.
+            git fetch --no-tags --depth=1 origin "refs/pull/${PR_NUMBER}/merge"
+            sha="$(git rev-parse FETCH_HEAD)"
+            head="$(git cat-file -p "${sha}" | awk '/^$/ { body=1 } !body && /^parent / && ++parents == 2 { print $2 }')"
+            if [[ "${head}" != "${APPROVED_HEAD}" ]]; then
+              echo "::error::The PR head changed after labeling. Review the new head and apply run-hygon-ci again."
+              exit 1
+            fi
+          fi
+          echo "sha=${sha}" >> "${GITHUB_OUTPUT}"
+
   build:
-    name: Build wheel (torch ${{ matrix.torch }})
+    name: Build wheel (DTK ${{ matrix.version.dtk }} / Python ${{ matrix.version.python }} / Torch ${{ matrix.version.torch }})
     needs: authorize
     if: needs.authorize.outputs.run_ci == 'true'
     runs-on: hygon-build
     timeout-minutes: 180
     container:
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ vars.DTK_VERSION }}-rockylinux8.6-py${{ vars.PY_VERSION }}
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.version.dtk }}-rockylinux8.6-py${{ matrix.version.python }}
       options: >-
         --volume /opt/hyhal:/opt/hyhal:ro
         --cap-add=SYS_PTRACE
@@ -153,48 +189,67 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        torch: ["2.11.0", "2.13.0"]
+        version: ${{ fromJSON(vars.AITER_PR_MATRIX) }}
     env:
-      DTK_VERSION: ${{ vars.DTK_VERSION }}
-      PY_VERSION: ${{ vars.PY_VERSION }}
-      TORCH_VERSION: ${{ matrix.torch }}
+      DTK_VERSION: ${{ matrix.version.dtk }}
+      PY_VERSION: ${{ matrix.version.python }}
+      TORCH_VERSION: ${{ matrix.version.torch }}
       PYPI_URL: ${{ vars.PYPI_URL }}
       AICC_BASE_URL: ${{ vars.AICC_BASE_URL }}
+      SOURCE_SHA: ${{ needs.authorize.outputs.source_sha }}
+      WHEEL_ID: dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
+      STAGING_DIR: >-
+        /ci_public/aiter-das/${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('sha-{0}', needs.authorize.outputs.source_sha) }}/dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4.4.0
         with:
-          # On `pull_request` the default ref is GitHub's merge commit of the PR
-          # into `main`. Under `pull_request_target` the action refuses to check
-          # out pull-request refs, so start from the trusted base branch and
-          # move to the merge commit in the next step.
-          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.ref || '' }}
+          ref: ${{ needs.authorize.outputs.source_sha }}
+          persist-credentials: false
           # The submodules (3rdparty/Moe, composable_kernel-das) are public, so
           # the default token is enough. Do not pass a PAT here: an expired or
           # over-scoped one turns an anonymous-friendly fetch into a 401.
           submodules: recursive
 
-      - name: Move to the pull-request merge commit
-        if: github.event_name == 'pull_request_target'
-        shell: bash
-        run: |
-          set -euo pipefail
-          # The merge commit is the pull request already merged with the base
-          # branch - the same tree the `pull_request` path checks out.
-          git fetch --no-tags --depth=1 origin \
-            "+refs/pull/${{ github.event.pull_request.number }}/merge:refs/remotes/pull/merge"
-          git checkout --detach refs/remotes/pull/merge
-          git submodule sync --recursive
-          git submodule update --init --recursive
-
       - name: Mark workspace safe for git
         shell: bash
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Restore wheel from /ci_public cache
+        id: cache
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -d /ci_public/aiter-das ]]; then
+            find /ci_public/aiter-das -mindepth 1 -maxdepth 3 -type d \
+              \( -name '.tmp.*' -o -name '.old.*' -o -name '.lock.*' \) -mmin +1440 \
+              -exec rm -rf -- {} +
+          fi
+          hit=false
+          info="${STAGING_DIR}/build-info.txt"
+          if [[ -f "${info}" && -f "${STAGING_DIR}/ci-merge-sha" ]]; then
+            wheel_name="$(sed -n 's/^wheel=//p' "${info}")"
+            wheel_sha="$(sed -n 's/^sha256=//p' "${info}")"
+            if grep -qx "wheel_id=${WHEEL_ID}" "${info}" \
+              && grep -qx "source_sha=${SOURCE_SHA}" "${info}" \
+              && [[ -n "${wheel_name}" && -f "${STAGING_DIR}/${wheel_name}" ]] \
+              && printf '%s  %s\n' "${wheel_sha}" "${wheel_name}" | (cd "${STAGING_DIR}" && sha256sum -c --status); then
+              hit=true
+            fi
+          fi
+          if [[ "${hit}" == true ]]; then
+            echo "Reusing cached wheel at ${STAGING_DIR}"
+            echo "hit=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "Cache miss for ${STAGING_DIR}"
+            echo "hit=false" >> "${GITHUB_OUTPUT}"
+          fi
 
       # Same package set as the GitLab .build-aiter-wheel before_script: torch /
       # triton / boltops from the DTK index, the DTK amdsmi build, and the AICC
       # LLVM toolchain the kernel build needs.
       - name: Prepare DTK and Python environment
+        if: steps.cache.outputs.hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -226,6 +281,7 @@ jobs:
           python -c 'import torch; assert torch.version.hip, "expected a HIP build"; print("torch", torch.__version__, "hip", torch.version.hip)'
 
       - name: Build manylinux wheel
+        if: steps.cache.outputs.hit != 'true'
         shell: bash
         run: |
           set -euo pipefail
@@ -235,24 +291,110 @@ jobs:
           git rev-parse HEAD > dist/ci-merge-sha
           cat dist/ci-merge-sha
 
+      - name: Stage wheel to /ci_public
+        if: steps.cache.outputs.hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel_path="$(ls dist/*manylinux*.whl)"
+          wheel_name="$(basename "${wheel_path}")"
+          IFS='-' read -r dist_name pkg_version py_tag abi_tag platform_tag extra <<< "${wheel_name}"
+          if [[ -n "${extra:-}" || -z "${platform_tag:-}" ]]; then
+            echo "::error::Unexpected wheel filename format: ${wheel_name}"
+            exit 1
+          fi
+          # Embed dtk/python/torch in the wheel build tag so parallel matrix
+          # builds remain distinguishable even outside the staging directory.
+          build_tag="0$(printf '%s' "${WHEEL_ID}" | tr '.-' '__')"
+          if [[ ! "${build_tag}" =~ ^0[0-9A-Za-z_]+$ ]]; then
+            echo "::error::Invalid wheel build tag: ${build_tag}"
+            exit 1
+          fi
+          unique_name="${dist_name}-${pkg_version}-${build_tag}-${py_tag}-${abi_tag}-${platform_tag}"
+          mv -- "${wheel_path}" "dist/${unique_name}"
+          wheel_sha="$(sha256sum "dist/${unique_name}" | awk '{print $1}')"
+          {
+            printf 'wheel_id=%s\n' "${WHEEL_ID}"
+            printf 'source_sha=%s\n' "${SOURCE_SHA}"
+            printf 'dtk=%s\n' "${DTK_VERSION}"
+            printf 'python=%s\n' "${PY_VERSION}"
+            printf 'torch=%s\n' "${TORCH_VERSION}"
+            printf 'wheel=%s\n' "${unique_name}"
+            printf 'sha256=%s\n' "${wheel_sha}"
+          } > dist/build-info.txt
+          parent="$(dirname "${STAGING_DIR}")"
+          mkdir -p "${parent}"
+          lock="${parent}/.lock.${WHEEL_ID}"
+          locked=false
+          for _ in $(seq 1 60); do
+            if mkdir "${lock}" 2>/dev/null; then
+              locked=true
+              break
+            fi
+            if find "${lock}" -maxdepth 0 -mmin +10 -print -quit | grep -q .; then
+              rm -rf -- "${lock}"
+              continue
+            fi
+            sleep 2
+          done
+          if [[ "${locked}" != true ]]; then
+            echo "::error::Timed out waiting for staging lock ${lock}"
+            exit 1
+          fi
+          trap 'rmdir "${lock}" 2>/dev/null || true' EXIT
+          tmp="${parent}/.tmp.${WHEEL_ID}.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.$$"
+          rm -rf -- "${tmp}"
+          mkdir -p "${tmp}"
+          cp "dist/${unique_name}" dist/ci-merge-sha dist/build-info.txt "${tmp}/"
+          test -f "${tmp}/${unique_name}"
+          test -f "${tmp}/ci-merge-sha"
+          test -f "${tmp}/build-info.txt"
+          if [[ -f "${STAGING_DIR}/build-info.txt" ]] \
+            && grep -qx "wheel_id=${WHEEL_ID}" "${STAGING_DIR}/build-info.txt" \
+            && grep -qx "source_sha=${SOURCE_SHA}" "${STAGING_DIR}/build-info.txt"; then
+            # Another run already staged this commit for the same PR/variant.
+            rm -rf -- "${tmp}"
+          else
+            # Replace any package left from an older commit of this PR.
+            old="${parent}/.old.${WHEEL_ID}.${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}.$$"
+            rm -rf -- "${old}"
+            if [[ -e "${STAGING_DIR}" ]]; then
+              mv -T -- "${STAGING_DIR}" "${old}"
+            fi
+            if ! mv -T -- "${tmp}" "${STAGING_DIR}"; then
+              if [[ -e "${old}" && ! -e "${STAGING_DIR}" ]]; then
+                mv -T -- "${old}" "${STAGING_DIR}" || true
+              fi
+              rm -rf -- "${tmp}"
+              echo "::error::Failed to publish wheel to ${STAGING_DIR}"
+              exit 1
+            fi
+            rm -rf -- "${old}"
+          fi
+          rmdir "${lock}" 2>/dev/null || true
+          trap - EXIT
+
       - name: Upload wheel
+        if: steps.cache.outputs.hit != 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: aiter-wheel-torch${{ matrix.torch }}
+          name: aiter-wheel-dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
           path: |
             dist/*manylinux*.whl
             dist/ci-merge-sha
+            dist/build-info.txt
           if-no-files-found: error
+          overwrite: true
           retention-days: 7
 
   test:
-    name: Test (${{ matrix.runner_tag }} / torch ${{ matrix.torch }})
+    name: Test (${{ matrix.runner.tag }} / DTK ${{ matrix.version.dtk }} / Python ${{ matrix.version.python }} / Torch ${{ matrix.version.torch }})
     needs: [authorize, build]
     if: needs.authorize.outputs.run_ci == 'true'
-    runs-on: ${{ matrix.runs_on }}
+    runs-on: ${{ matrix.runner.label }}
     timeout-minutes: 360
     container:
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ vars.DTK_VERSION }}-rockylinux8.6-py${{ vars.PY_VERSION }}
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.version.dtk }}-rockylinux8.6-py${{ matrix.version.python }}
       # The self-hosted HCU Runner provides these host devices and runtime
       # libraries. All operator tests run inside this container.
       options: >-
@@ -265,66 +407,70 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # The tag is kept in the optest output directory name, which is what
-        # the performance baselines are recorded under.
-        include:
-          - { runs_on: hygon-bw1100-4card, runner_tag: bw1100, torch: "2.11.0" }
-          - { runs_on: hygon-bw1100-4card, runner_tag: bw1100, torch: "2.13.0" }
-          - { runs_on: hygon-bw1000-4card, runner_tag: bw1000, torch: "2.11.0" }
-          - { runs_on: hygon-bw1000-4card, runner_tag: bw1000, torch: "2.13.0" }
+        version: ${{ fromJSON(vars.AITER_PR_MATRIX) }}
+        runner:
+          - { label: hygon-bw1100-4card, tag: bw1100 }
+          - { label: hygon-bw1000-4card, tag: bw1000 }
     env:
-      DTK_VERSION: ${{ vars.DTK_VERSION }}
-      PY_VERSION: ${{ vars.PY_VERSION }}
-      TORCH_VERSION: ${{ matrix.torch }}
+      DTK_VERSION: ${{ matrix.version.dtk }}
+      PY_VERSION: ${{ matrix.version.python }}
+      TORCH_VERSION: ${{ matrix.version.torch }}
       PYPI_URL: ${{ vars.PYPI_URL }}
       AICC_BASE_URL: ${{ vars.AICC_BASE_URL }}
-      RUNNER_TAG: ${{ matrix.runner_tag }}
-      CI_NAME: ${{ format('{0}_dtk{1}_torch{2}_py{3}', matrix.runner_tag, vars.DTK_VERSION, matrix.torch, vars.PY_VERSION) }}
+      CI_NAME: ${{ format('{0}_dtk{1}_torch{2}_py{3}', matrix.runner.tag, matrix.version.dtk, matrix.version.torch, matrix.version.python) }}
+      CI_TEST_BRANCH: ci-${{ matrix.runner.tag }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
+      SOURCE_SHA: ${{ needs.authorize.outputs.source_sha }}
+      WHEEL_ID: dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
+      STAGING_DIR: >-
+        /ci_public/aiter-das/${{ github.event.pull_request.number && format('pr-{0}', github.event.pull_request.number) || format('sha-{0}', needs.authorize.outputs.source_sha) }}/dtk${{ matrix.version.dtk }}-py${{ matrix.version.python }}-torch${{ matrix.version.torch }}
     steps:
       - name: Check out source
         uses: actions/checkout@v4.4.0
         with:
-          ref: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.ref || '' }}
+          ref: ${{ needs.authorize.outputs.source_sha }}
+          persist-credentials: false
 
-      - name: Move to the pull-request merge commit
-        if: github.event_name == 'pull_request_target'
+      - name: Fetch wheel from /ci_public
         shell: bash
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin \
-            "+refs/pull/${{ github.event.pull_request.number }}/merge:refs/remotes/pull/merge"
-          git checkout --detach refs/remotes/pull/merge
-          # The tests need no repository credentials after this point.
-          git config --unset-all http.https://github.com/.extraheader || true
-
-      - name: Download wheel
-        uses: actions/download-artifact@v4
-        with:
-          name: aiter-wheel-torch${{ matrix.torch }}
-          path: dist
+          info="${STAGING_DIR}/build-info.txt"
+          if [[ ! -f "${info}" || ! -f "${STAGING_DIR}/ci-merge-sha" ]]; then
+            echo "::error::Cached wheel metadata not found at ${STAGING_DIR}"
+            exit 1
+          fi
+          if ! grep -qx "wheel_id=${WHEEL_ID}" "${info}" \
+            || ! grep -qx "source_sha=${SOURCE_SHA}" "${info}"; then
+            echo "::error::Cached wheel at ${STAGING_DIR} does not match ${WHEEL_ID} / ${SOURCE_SHA}"
+            exit 1
+          fi
+          wheel_name="$(sed -n 's/^wheel=//p' "${info}")"
+          wheel_sha="$(sed -n 's/^sha256=//p' "${info}")"
+          if [[ -z "${wheel_name}" || ! -f "${STAGING_DIR}/${wheel_name}" ]]; then
+            echo "::error::Cached wheel file missing at ${STAGING_DIR}/${wheel_name}"
+            exit 1
+          fi
+          if ! printf '%s  %s\n' "${wheel_sha}" "${wheel_name}" | (cd "${STAGING_DIR}" && sha256sum -c --status); then
+            echo "::error::Cached wheel checksum mismatch at ${STAGING_DIR}/${wheel_name}"
+            exit 1
+          fi
+          mkdir -p dist
+          cp "${STAGING_DIR}/${wheel_name}" "${STAGING_DIR}/ci-merge-sha" "${info}" dist/
 
       - name: Verify the wheel matches this tree
         shell: bash
         run: |
           set -euo pipefail
-          expected="$(cat dist/ci-merge-sha)"
-          actual="$(git rev-parse HEAD)"
-          if [ "${expected}" != "${actual}" ]; then
-            echo "::error::The PR moved while CI was running (built ${expected}, checked out ${actual}). A new run has been queued for the newer merge."
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          if [[ "$(cat dist/ci-merge-sha)" != "$(git rev-parse HEAD)" ]]; then
+            echo "::error::The wheel and the checked-out source were built from different commits."
             exit 1
           fi
 
       - name: Name the merge commit for optest
         shell: bash
         run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE"
-          # refs/pull/<n>/merge is deliberately checked out detached. optest
-          # local-source mode needs a branch name, so name this exact merge
-          # commit locally without changing the source under test.
-          if ! git symbolic-ref --quiet HEAD >/dev/null; then
-            git switch --create "ci-${RUNNER_TAG}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          fi
-          git branch --show-current
+          git switch --create "${CI_TEST_BRANCH}"
 
       - name: Prepare DTK and Python environment
         shell: bash
@@ -363,12 +509,13 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          set -uo pipefail
-          if [ -f /opt/dtk/env.sh ]; then source /opt/dtk/env.sh; fi
+          set -euo pipefail
+          if [[ -f /opt/dtk/env.sh ]]; then source /opt/dtk/env.sh; fi
           python -m pip install --force-reinstall --no-deps dist/*manylinux*.whl
           optest --op_name aiter --test_mode all --test_dir "$GITHUB_WORKSPACE"
 
       - name: Generate JUnit report
+        id: junit
         if: always()
         continue-on-error: true
         shell: bash
@@ -381,49 +528,49 @@ jobs:
           python - <<'PY'
           import os
           import xml.etree.ElementTree as ET
+          from html import escape
           from pathlib import Path
 
           name = os.environ["CI_NAME"]
-          summary = os.environ["GITHUB_STEP_SUMMARY"]
-          report = Path(os.environ["GITHUB_WORKSPACE"]) / "op_tests/ci_tests" / (name + "_aiter_performance_output.xml")
+          report = Path(os.environ["GITHUB_WORKSPACE"]) / "op_tests/ci_tests" / f"{name}_aiter_performance_output.xml"
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
+              summary.write(f"## {name}\n\n")
+              if not report.is_file():
+                  summary.write("No JUnit report was produced.\n")
+                  raise SystemExit(0)
 
-          if not report.is_file():
-              with open(summary, "a") as fh:
-                  fh.write("## " + name + "\n\nNo JUnit report was produced.\n")
-              raise SystemExit(0)
+              suite = ET.parse(report).getroot()
+              summary.write("| Result | Count |\n|---|---:|\n")
+              for result in ("tests", "failures", "errors", "skipped"):
+                  summary.write(f"| {result} | {suite.get(result, '0')} |\n")
 
-          suite = ET.parse(report).getroot()
-          tests = int(suite.get("tests", 0))
-          failures = int(suite.get("failures", 0))
-          skipped = int(suite.get("skipped", 0))
-          failed_cases = [c.get("name") for c in suite.iter("testcase") if c.find("failure") is not None]
-
-          with open(summary, "a") as fh:
-              fh.write("## " + name + "\n\n")
-              fh.write("| result | count |\n|---|---|\n")
-              fh.write("| tests | %d |\n| failed | %d |\n| skipped | %d |\n" % (tests, failures, skipped))
+              failed_cases = [
+                  case.get("name", "") for case in suite.iter("testcase")
+                  if case.find("failure") is not None or case.find("error") is not None
+              ]
               if failed_cases:
-                  fh.write("\n<details><summary>Failed cases</summary>\n\n")
+                  summary.write("\n<details><summary>Failed cases</summary>\n\n")
                   for case in failed_cases:
-                      fh.write("- `" + str(case) + "`\n")
-                  fh.write("\n</details>\n")
+                      summary.write(f"- <code>{escape(case)}</code>\n")
+                  summary.write("\n</details>\n")
           PY
 
       - name: Upload test report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: aiter-test-${{ matrix.runner_tag }}-torch${{ matrix.torch }}
+          name: aiter-test-${{ env.CI_NAME }}
           path: |
             op_tests/ci_tests/${{ env.CI_NAME }}_aiter_performance_output.xml
             dist/*manylinux*.whl
           if-no-files-found: warn
+          overwrite: true
           retention-days: 7
 
       # The JUnit steps above continue on failure so the report is always
-      # uploaded; this step makes an optest failure fail the job.
+      # uploaded; this step makes an optest or JUnit-report failure fail the job.
       - name: Mark operator-test failure
-        if: always() && steps.optest.outcome == 'failure'
+        if: always() && (steps.optest.outcome == 'failure' || steps.junit.outcome == 'failure')
         shell: bash
         run: exit 1
 
@@ -477,20 +624,69 @@ jobs:
 
           echo "Both wheels built and all operator tests passed."
 
+  cleanup-pr-staging:
+    name: Clean up closed PR staging
+    if: ${{ github.event_name == 'pull_request_target' && github.event.action == 'closed' }}
+    runs-on: hygon-cpu
+    timeout-minutes: 10
+    steps:
+      - name: Remove PR staging directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf -- "/ci_public/aiter-das/pr-${{ github.event.pull_request.number }}"
+
+  prune-staging:
+    name: Prune stale /ci_public staging
+    if: ${{ github.event_name == 'schedule' }}
+    runs-on: hygon-cpu
+    timeout-minutes: 10
+    steps:
+      - name: Remove stale temp files and closed PR staging
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          root=/ci_public/aiter-das
+          [[ -d "${root}" ]] || exit 0
+          # Only incomplete temp/backup/lock entries are pruned by age.
+          # Complete PR packages are kept until the PR is closed.
+          find "${root}" -mindepth 1 -maxdepth 3 -type d \
+            \( -name '.tmp.*' -o -name '.old.*' -o -name '.lock.*' \) \
+            -mmin +1440 -exec rm -rf -- {} +
+          find "${root}" -mindepth 1 -maxdepth 1 -type d -name 'sha-*' \
+            -mmin +10080 -exec rm -rf -- {} +
+          shopt -s nullglob
+          for dir in "${root}"/pr-*; do
+            pr="${dir##*/pr-}"
+            [[ "${pr}" =~ ^[0-9]+$ ]] || continue
+            if ! response="$(curl -fsS --retry 3 \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "Accept: application/vnd.github+json" \
+              "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/pulls/${pr}")"; then
+              echo "::warning::Unable to query PR ${pr}; keeping ${dir}"
+              continue
+            fi
+            state="$(printf '%s' "${response}" | sed -n 's/.*"state"[[:space:]]*:[[:space:]]*"\([a-z]*\)".*/\1/p' | head -n 1)"
+            if [[ "${state}" == closed ]]; then
+              rm -rf -- "${dir}"
+            fi
+          done
+
   cleanup-label:
     name: Cleanup CI label
     # Consume the approval label once the run it started has finished, so a
     # stale label cannot approve a later push. Runs only for the
     # pull_request_target path, which has a write-capable token.
     if: >
-      always() &&
+      !cancelled() && needs.ci-gate.result != 'skipped' &&
       github.event_name == 'pull_request_target' &&
       github.event.label.name == 'run-hygon-ci'
     needs: ci-gate
     runs-on: hygon-cpu
     timeout-minutes: 5
     permissions:
-      contents: read
       pull-requests: write
       issues: write
     steps:
@@ -498,14 +694,14 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          set -uo pipefail
-          # Pull-request labels live on the issues endpoint. Removing a label
-          # that is already gone returns 404, which is expected and ignored.
-          curl -sS -o /dev/null -w '%{http_code}\n' -X DELETE \
+          set -euo pipefail
+          status="$(curl -sS --retry 3 -o /dev/null -w '%{http_code}' -X DELETE \
             -H "Authorization: Bearer ${GH_TOKEN}" \
             -H "Accept: application/vnd.github+json" \
-            "https://api.github.com/repos/${REPO}/issues/${PR_NUMBER}/labels/run-hygon-ci" \
-            || true
+            "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/labels/run-hygon-ci")"
+          if [[ "${status}" != 200 && "${status}" != 204 && "${status}" != 404 ]]; then
+            echo "::error::Removing run-hygon-ci returned HTTP ${status}."
+            exit 1
+          fi
