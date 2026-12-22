@@ -2,7 +2,8 @@
 # .gitlab-ci.yml. Runs on every push to `main` (after a merge) and can also be
 # dispatched by hand.
 #
-# Matrix matches the GitLab parallel:matrix:
+# Matrix matches the GitLab parallel:matrix (stored in the AITER_NIGHTLY_MATRIX
+# repository variable, same scheme as deepgemm's DEEPGEMM_NIGHTLY_MATRIX):
 #   DTK 26.10 + Python 3.12, torch 2.11.0 and 2.13.0   (default combination)
 #   DTK 26.04 + Python 3.10, torch 2.11.0              (legacy combination)
 
@@ -15,20 +16,23 @@ on:
 
 permissions:
   contents: read
+  pull-requests: read
+  actions: read
 
 # Never publish two overlapping nightlies; queue instead of cancelling, so a
 # build that already started is not left half-uploaded.
 concurrency:
-  group: publish-nightly-${{ github.ref }}
+  group: aiter-nightly-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   publish:
-    name: Publish (dtk${{ matrix.dtk }} / py${{ matrix.py }} / torch${{ matrix.torch }})
+    name: Publish (DTK ${{ matrix.version.dtk }} / Python ${{ matrix.version.python }} / Torch ${{ matrix.version.torch }})
+    if: github.ref == 'refs/heads/main'
     runs-on: hygon-build
-    timeout-minutes: 180
+    timeout-minutes: 360
     container:
-      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.dtk }}-rockylinux8.6-py${{ matrix.py }}
+      image: ${{ vars.HARBOR_SITE }}/hcu/base/dtk:${{ matrix.version.dtk }}-rockylinux8.6-py${{ matrix.version.python }}
       options: >-
         --volume /opt/hyhal:/opt/hyhal:ro
         --cap-add=SYS_PTRACE
@@ -36,19 +40,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { dtk: "26.10", py: "3.12", torch: "2.11.0" }
-          - { dtk: "26.10", py: "3.12", torch: "2.13.0" }
-          - { dtk: "26.04", py: "3.10", torch: "2.11.0" }
+        version: ${{ fromJSON(vars.AITER_NIGHTLY_MATRIX) }}
     env:
-      DTK_VERSION: ${{ matrix.dtk }}
-      PY_VERSION: ${{ matrix.py }}
-      TORCH_VERSION: ${{ matrix.torch }}
+      DTK_VERSION: ${{ matrix.version.dtk }}
+      PY_VERSION: ${{ matrix.version.python }}
+      TORCH_VERSION: ${{ matrix.version.torch }}
       PYPI_URL: ${{ vars.PYPI_URL }}
       AICC_BASE_URL: ${{ vars.AICC_BASE_URL }}
     steps:
       - name: Check out source
-        uses: actions/checkout@v4.4.0
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           # Public submodules; the default checkout token is sufficient.
           submodules: recursive
@@ -92,6 +93,7 @@ jobs:
         shell: bash
         env:
           PYPI_NIGHTLY_PASSWORD: ${{ secrets.PYPI_NIGHTLY_PASSWORD }}
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           : "${PYPI_NIGHTLY_PASSWORD:?missing PYPI_NIGHTLY_PASSWORD secret}"
