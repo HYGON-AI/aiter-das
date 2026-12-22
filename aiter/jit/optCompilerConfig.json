@@ -930,6 +930,7 @@
             "f'{AITER_CSRC_DIR}/pybind/moe_c_w4a8_pybind.cu'",
             "f'{MOE_C_CSRC_FOR_AITER_DIR}/moe_w4a8_utils.h'",
             "f'{MOE_C_CSRC_FOR_AITER_DIR}/moe_w4a8_config.h'",
+            "f'{MOE_C_CSRC_FOR_AITER_DIR}/moe_w4a8_wasp.h'",
             "f'{MOE_C_CSRC_FOR_AITER_DIR}/moe_w4a8_opt.h'",
             "f'{AITER_CSRC_DIR}/py_itfs_moe_c/moe_c_w4a8.cu'"
         ],
