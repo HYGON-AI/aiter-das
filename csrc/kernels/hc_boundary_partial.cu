@@ -47,6 +47,7 @@ using at::kStrided;
 #include <climits>
 #include <cstdlib>
 #include <mutex>
+#include <type_traits>
 #include <vector>
 #include <optional>
 #include <string_view>
@@ -264,7 +265,7 @@ void hc_boundary_partial_gfx938(Args p, int rows) {
   boundary_tile<Post, Combine, true>(p, rows);
 }
 
-namespace packed120 {
+namespace packed_verify {
 using I4 = int __attribute__((ext_vector_type(4)));
 #if defined(__gfx938__)
 
@@ -287,114 +288,179 @@ __device__ __forceinline__ F4 ldf(const void *p, int idx, int bytes) {
 }
 #endif
 
-// Four wave64s share 24 KiB of weights across 32 rows. Use the actual block
-// size to avoid VGPR spills under LightOp's global 1024-thread build option.
-__global__ __launch_bounds__(256)
-void hc_boundary_v8_18(const I4 *__restrict__ x, const I4 *__restrict__ r,
-                       const F4 *__restrict__ post, const F4 *__restrict__ comb,
-                       const F4 *__restrict__ pre, const float *__restrict__ w,
-                       I4 *__restrict__ ro, I4 *__restrict__ y, F4 *__restrict__ mix,
-                       float *__restrict__ sq, int M) {
+// Two wave64s project 16 rows directly. With four waves, two row groups
+// share the same 24 KiB of weights via LDS. In both cases a lane updates
+// eight BF16 values. Bound the kernel by its real block size.
+template <int Rows>
+__global__ __launch_bounds__(Rows * 8) void hc_boundary_packed_verify(
+    const I4 *__restrict__ x, const I4 *__restrict__ r, const F4 *__restrict__ post,
+    const F4 *__restrict__ comb, const F4 *__restrict__ pre, const float *__restrict__ w,
+    I4 *__restrict__ ro, I4 *__restrict__ y, F4 *__restrict__ mix, float *__restrict__ sq, int M) {
 #if defined(__gfx938__)
 #pragma clang fp contract(fast)
-  constexpr int BM = 32;
+
   const int tid = threadIdx.x, wave = tid / 64, p = tid % 16, q = tid % 64 / 16;
-  const int t = blockIdx.y, base = blockIdx.x * 32;
-  const int arow = (wave % 2) * 16 + p, right = wave / 2;
+  static_assert(Rows == 16 || Rows == 32);
+  constexpr bool direct = Rows == 16;
+  const int t = blockIdx.y, base = blockIdx.x * Rows;
+  const int arow = direct ? p : (wave % 2) * 16 + p, right = direct ? wave : wave / 2;
   const int u = tid / 8, m = base + u, h = t * 8 + tid % 8;
   const int row = m < M ? m : 0;
   // The high eight dummy columns of the right tile can read valid weights. Never store them.
   const int n = right * 16 + (p & (right ? 7 : 15));
-  __shared__ F2 smA[BM * 32];
-  __shared__ F4 smB[24 * 16];
-  // 4 * 24 * 64 floats per slice, fetched in six rounds by 256 lanes.
-  const F4 *wt = (const F4 *)w + t * 1536;
-  F4 weights[6];
+  // Save the already rounded BF16 pairs in LDS. Expand to float2 only
+  // when consumed, so eight pairs need eight live registers, not sixteen.
+  // Four extra dwords per group skew consecutive writes by four banks.
+  constexpr int stride = 4 * Rows + 4;
+  // Direct projection can afford two activation buffers: the barrier that
+  // publishes route k also protects the reuse of route k-1 on the next pass.
+  constexpr int buffers = direct ? 2 : 1;
+  __shared__ int smA[buffers][8 * stride];
+  __shared__ F4 smB[24 * 16];  // Unused and eliminated for Rows == 16.
+
+  constexpr int slc = 2;
+  F4 weights[direct ? 16 : 6];
+  if constexpr (!direct) {
 #pragma unroll
-  for (int j = 0; j < 6; j++) weights[j] = wt[j * 256 + tid];
-  I4 xx = ld4(buf(x, M * 10240), (row * 640 + h) * 16, 0, 0), rr[4];
+    for (int j = 0; j < 6; j++)
+      weights[j] = __builtin_bit_cast(
+          F4, ld4(buf(w, 24 * 20480 * 4), (t * 1536 + j * 256 + tid) * 16, 0, slc));
+  }
+  I4 xx = ld4(buf(x, M * 10240), (row * 640 + h) * 16, 0, slc), rr[4];
   F4 post4 = ldf(post, row, M * 16), pre4 = ldf(pre, row, M * 16), c[4];
 #pragma unroll
   for (int z = 0; z < 4; ++z) {
-    rr[z] = ld4(buf(r, M * 40960), (row * 2560 + z * 640 + h) * 16, 0, 0);
+    rr[z] = ld4(buf(r, M * 40960), (row * 2560 + z * 640 + h) * 16, 0, slc);
   }
   I4 zv[4];
-  // Four lanes read one comb row each and exchange the four rows.
-  F4 cc = comb[row * 4 + tid % 4];
+  // Quad permute broadcasts one coefficient row to each group of four lanes.
+  const I4 cc = ld4(buf(comb, M * 64), (row * 4 + tid % 4) * 16, 0, 0);
 #pragma unroll
-  for (int a = 0; a < 4; a++) {
-    for (int j = 0; j < 4; j++) c[a][j] = __shfl(cc[j], a, 4);
+  for (int j = 0; j < 4; ++j) {
+    c[0][j] = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(cc[j], 0x00, 15, 15, true));
+    c[1][j] = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(cc[j], 0x55, 15, 15, true));
+    c[2][j] = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(cc[j], 0xaa, 15, 15, true));
+    c[3][j] = __builtin_bit_cast(float, __builtin_amdgcn_mov_dpp(cc[j], 0xff, 15, 15, true));
+  }
+  if constexpr (direct) {
+    // Keep the default cache policy for weights shared across row blocks.
+#pragma unroll
+    for (int j = 0; j < 16; ++j)
+      weights[j] = ldf(w, t * 1536 + j * 96 + q * 24 + n, 24 * 20480 * 4);
   }
   F2 ya[4] = {};
   F4 acc = {};
   float total = 0;
+  float route_sq[4];
+  // Register tile from route k-1 stays valid while LDS is reused for k.
+  // Iteration 0 fills the pipeline and iteration 4 drains it.
+  int AA[8];
+  F4 BB[4];
 #pragma unroll
-  for (int k = 0; k < 4; ++k) {
-    if (k) __syncthreads();
-    if (!(k & 1)) {
-      smB[tid] = weights[k * 3 / 2];
-      if (tid < 128) smB[256 + tid] = weights[k * 3 / 2 + 1];
-    } else {
-      if (tid >= 128) smB[tid - 128] = weights[k * 3 / 2];
-      smB[128 + tid] = weights[k * 3 / 2 + 1];
-    }
-    I4 v;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) {
-      F2 a = expand(xx[i]) * post4[k];
-#pragma unroll
-      for (int z = 0; z < 4; ++z) a += expand(rr[z][i]) * c[z][k];
-      v[i] = pack(a);
-      F2 z = expand(v[i]);
-      ya[i] += z * pre4[k];
-      smA[u * 32 + ((tid % 8 * 4 + i) ^ (u % 16))] = z;
-    }
-    zv[k] = v;
-    __syncthreads();
-
-    // Fold the same four pairs in each group as BM16. Even and odd implement
-    // the two lanes separated by 4 in the original XOR 4,2,1 reduction.
-    float even = 0, odd = 0;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) {
-      F2 a = smA[arow * 32 + ((4 * i + q) ^ p)];
-      F4 tmp = smB[i / 2 * 96 + q * 24 + n];
-      F2 b = (i & 1) ? tmp.zw : tmp.xy;
-      acc = __builtin_hcu_mmac_16x16x8_f32_lit_lts(a, b, acc, 1, 0);
-      {
-        F2 z = a * a;
-        if (i & 1) {
-          odd += z[0];
-          odd += z[1];
+  for (int k = 0; k < 5; ++k) {
+    if (k < 4) {
+      if constexpr (!direct) {
+        if (k) __syncthreads();
+        if (!(k & 1)) {
+          smB[tid] = weights[k * 3 / 2];
+          if (tid < 128) smB[256 + tid] = weights[k * 3 / 2 + 1];
         } else {
-          even += z[0];
-          even += z[1];
+          if (tid >= 128) smB[tid - 128] = weights[k * 3 / 2];
+          smB[128 + tid] = weights[k * 3 / 2 + 1];
         }
       }
-    }
-    {
-      if (right) {
-        float sum = even + odd;
-        sum += __shfl_xor(sum, 32);
-        sum += __shfl_xor(sum, 16);
-        total += sum;
+      I4 v;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        F2 a = expand(xx[i]) * post4[k];
+#pragma unroll
+        for (int z = 0; z < 4; ++z) a += expand(rr[z][i]) * c[z][k];
+        v[i] = pack(a);
+        F2 z = expand(v[i]);
+
+        ya[i] += z * pre4[k];
       }
+      zv[k] = v;
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        smA[k % buffers][u % 16 + u / 16 * 64 + (tid % 8) * stride + i * 16] = v[i];
+      }
+    }
+    if (k) {
+      // Match the original even/odd reduction order. Both halves execute
+      // the same operations. Avoid contracting the squares into FMAs
+      // to preserve Triton rounding even for subnormal squares.
+      float even = 0, odd = 0;
+#pragma unroll
+      for (int i = 0; i < 8; ++i) {
+        F2 a = expand(AA[i]);
+        F4 tmp = BB[i / 2];
+        F2 b = (i & 1) ? tmp.zw : tmp.xy;
+        acc = __builtin_hcu_mmac_16x16x8_f32_lit_lts(a, b, acc, 1, 0);
+        {
+#pragma clang fp contract(off)
+          F2 aa = a * a;
+          if (i & 1) {
+            odd += aa.x;
+            odd += aa.y;
+          } else {
+            even += aa.x;
+            even += aa.y;
+          }
+        }
+      }
+      float sum = even + odd;
+      route_sq[k - 1] = sum;
+    }
+    if (k < 4) {
+      __syncthreads();
+#pragma unroll
+      for (int i = 0; i < 8; ++i)
+        AA[i] = smA[k % buffers][i * stride + p + arow / 16 * 64 + q * 16];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        if constexpr (direct)
+          BB[i] = weights[k * 4 + i];
+        else
+          BB[i] = smB[i * 96 + q * 24 + n];
+      }
+      // Keep all LDS reads together before the next route. No ISA emitted.
+      asm volatile("" ::"v"(AA[0]), "v"(AA[1]), "v"(AA[2]), "v"(AA[3]), "v"(AA[4]), "v"(AA[5]),
+                   "v"(AA[6]), "v"(AA[7]), "v"(BB[0]), "v"(BB[1]), "v"(BB[2]), "v"(BB[3])
+                   : "memory");
+    }
+  }
+  // Only right-hand waves need the row reduction. Exchange lanes in
+  // the original XOR 32, XOR 16 order, then accumulate routes 0..3.
+  if (right) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      constexpr int xor16 = (16 << 10) | 31;
+      float v = route_sq[j];
+      v += __builtin_bit_cast(
+          float, __builtin_amdgcn_ds_bpermute(((tid & 63) ^ 32) * 4, __builtin_bit_cast(int, v)));
+      v +=
+          __builtin_bit_cast(float, __builtin_amdgcn_ds_swizzle(__builtin_bit_cast(int, v), xor16));
+      total += v;
     }
   }
   // Delay all global residual stores until after the last LDS exchange.
   if (m < M) {
 #pragma unroll
-    for (int k = 0; k < 4; ++k) st4(zv[k], buf(ro, M * 40960), (m * 2560 + k * 640 + h) * 16, 0, 0);
+    for (int k = 0; k < 4; ++k)
+      st4(zv[k], buf(ro, M * 40960), (m * 2560 + k * 640 + h) * 16, 0, slc);
   }
   I4 yt;
 #pragma unroll
   for (int i = 0; i < 4; ++i) yt[i] = pack(ya[i]);
   if (m < M) {
-    st4(yt, buf(y, M * 10240), (m * 640 + h) * 16, 0, 0);
+    st4(yt, buf(y, M * 10240), (m * 640 + h) * 16, 0, slc);
   }
   if (right && q == 0 && base + arow < M) sq[t * M + base + arow] = total;
   const int n4 = right * 4 + q;
-  if (base + arow < M && n4 < 6) mix[(t * M + base + arow) * 6 + n4] = acc;
+  if (base + arow < M && n4 < 6)
+    st4(__builtin_bit_cast(I4, acc), buf(mix, 80 * M * 96), 16 * ((t * M + base + arow) * 6 + n4),
+        0, 0);
 #else
   __builtin_trap();
 #endif
@@ -404,6 +470,8 @@ void hc_boundary_v8_18(const I4 *__restrict__ x, const I4 *__restrict__ r,
 // storage alive for the worker lifetime. Never evict entries used by graphs.
 // Versionless inference tensors require an explicit immutable-weight contract.
 static Tensor packed_weight(const Tensor &weight, hipStream_t stream) {
+  // Retain the original switch name for deployed workers. The cached
+  // permutation depends only on the weight, never on M or the EP group.
   const char *mode = std::getenv("SGLANG_HCU_MHC_PACK120");
   const bool tracked = !weight.is_inference();
   if (mode ? std::string_view(mode) != "1" : !tracked) return {};
@@ -443,7 +511,7 @@ static Tensor packed_weight(const Tensor &weight, hipStream_t stream) {
   entries.push_back({weight, packed, weight.data_ptr(), version});
   return packed;
 }
-}  // namespace packed120
+}  // namespace packed_verify
 
 using Opt = std::optional<Tensor>;
 
@@ -524,15 +592,23 @@ bool hc_boundary_partial_wave4_out(
          static_cast<F4 *>(mix.data_ptr()), sq.data_ptr<float>(),
          x ? int(x->stride(0) / 4) : 0, int(res.stride(0) / 4)};
   const auto stream = at::cuda::getCurrentCUDAStream();
-  if (M == 120 && x && pre && x->is_contiguous() && res.is_contiguous()) {
-    const auto wp = packed120::packed_weight(w, stream);
+  if (x && pre && x->is_contiguous() && res.is_contiguous()) {
+    const auto wp = packed_verify::packed_weight(w, stream);
     if (wp.defined()) {
-      using packed120::I4;
-      packed120::hc_boundary_v8_18<<<dim3(4, S), 256, 0, stream>>>(
-          reinterpret_cast<const I4*>(p.x), reinterpret_cast<const I4*>(p.res),
-          p.post, p.comb, p.pre, wp.data_ptr<float>(),
-          reinterpret_cast<I4*>(p.out), reinterpret_cast<I4*>(p.y),
-          p.mix, p.sq, M);
+      using packed_verify::I4;
+      // Select from the local VERIFY rows. No global batch or EP assumption.
+      auto launch_packed = [&](auto tile) {
+        constexpr int Rows = decltype(tile)::value;
+        packed_verify::hc_boundary_packed_verify<Rows>
+            <<<dim3((M + Rows - 1) / Rows, S), Rows * 8, 0, stream>>>(
+                reinterpret_cast<const I4 *>(p.x), reinterpret_cast<const I4 *>(p.res), p.post,
+                p.comb, p.pre, wp.data_ptr<float>(), reinterpret_cast<I4 *>(p.out),
+                reinterpret_cast<I4 *>(p.y), p.mix, p.sq, M);
+      };
+      if (M <= 96)
+        launch_packed(std::integral_constant<int, 16>{});
+      else
+        launch_packed(std::integral_constant<int, 32>{});
       C10_CUDA_KERNEL_LAUNCH_CHECK();
       return true;
     }

@@ -57,43 +57,45 @@ def bench_graph_us(fn, reps: int = 20, iters: int = 30) -> float:
 def run_boundary_parity():
     print("=== mHC Boundary Partial Wave4 Parity ===")
     for m in (6, 96, 120, 192):
-        os.environ["SGLANG_HCU_MHC_PACK120"] = "1" if m == 120 else "0"
-        gen = torch.Generator().manual_seed(261 + m)
-        x = torch.randint(-2, 3, (m, H), generator=gen).float()
-        res = torch.randint(-2, 3, (m, 4, H), generator=gen).float()
-        post = torch.full((m, 4), 0.5)
-        comb = torch.eye(4).unsqueeze(0).expand(m, 4, 4).contiguous()
-        pre = torch.full((m, 4), 0.25)
-        w = torch.randint(-2, 3, (24, 4, H), generator=gen).float()
+        for pack_mode in ("0", "1"):
+            os.environ["SGLANG_HCU_MHC_PACK120"] = pack_mode
+            gen = torch.Generator().manual_seed(261 + m + int(pack_mode))
+            x = torch.randint(-2, 3, (m, H), generator=gen).float()
+            res = torch.randint(-2, 3, (m, 4, H), generator=gen).float()
+            post = torch.full((m, 4), 0.5)
+            comb = torch.eye(4).unsqueeze(0).expand(m, 4, 4).contiguous()
+            pre = torch.full((m, 4), 0.25)
+            w = torch.randint(-2, 3, (24, 4, H), generator=gen).float()
 
-        x_d, r_d = x.bfloat16().cuda(), res.bfloat16().cuda()
-        post_d, comb_d, pre_d = post.cuda(), comb.cuda(), pre.cuda()
-        w_d = w.flatten(1).cuda()
-        ro_d = torch.empty_like(r_d)
-        y_d = torch.empty_like(x_d)
-        mix_d = torch.empty(S, m, 24, device="cuda")
-        sq_d = torch.empty(S, m, device="cuda")
+            x_d, r_d = x.bfloat16().cuda(), res.bfloat16().cuda()
+            post_d, comb_d, pre_d = post.cuda(), comb.cuda(), pre.cuda()
+            w_d = w.flatten(1).cuda()
+            ro_d = torch.empty_like(r_d)
+            y_d = torch.empty_like(x_d)
+            mix_d = torch.empty(S, m, 24, device="cuda")
+            sq_d = torch.empty(S, m, device="cuda")
 
-        ok = hc_boundary_partial_wave4_out(
-            x_d, r_d, post_d, comb_d, pre_d, w_d, ro_d, y_d, mix_d, sq_d
-        )
-        assert ok, f"hc_boundary_partial_wave4_out returned False for M={m}"
-        ref_ro = res + x.unsqueeze(1) * post.unsqueeze(-1)
-        ref_y = (ref_ro * pre.unsqueeze(-1)).sum(1)
-        ref_mix = torch.einsum("misk,nisk->smn", ref_ro.view(m, 4, S, 64), w.view(24, 4, S, 64))
-        ref_sq = ref_ro.square().view(m, 4, S, 64).sum((1, 3)).T
-        assert torch.equal(ro_d.cpu(), ref_ro.bfloat16()), f"ro mismatch M={m}"
-        assert torch.equal(y_d.cpu(), ref_y.bfloat16()), f"y mismatch M={m}"
-        assert torch.equal(mix_d.cpu(), ref_mix), f"mix mismatch M={m}"
-        assert torch.equal(sq_d.cpu(), ref_sq), f"sq mismatch M={m}"
+            ok = hc_boundary_partial_wave4_out(
+                x_d, r_d, post_d, comb_d, pre_d, w_d, ro_d, y_d, mix_d, sq_d
+            )
+            assert ok, f"hc_boundary_partial_wave4_out returned False for M={m} PACK120={pack_mode}"
+            ref_ro = res + x.unsqueeze(1) * post.unsqueeze(-1)
+            ref_y = (ref_ro * pre.unsqueeze(-1)).sum(1)
+            ref_mix = torch.einsum("misk,nisk->smn", ref_ro.view(m, 4, S, 64), w.view(24, 4, S, 64))
+            ref_sq = ref_ro.square().view(m, 4, S, 64).sum((1, 3)).T
+            assert torch.equal(ro_d.cpu(), ref_ro.bfloat16()), f"ro mismatch M={m} PACK120={pack_mode}"
+            assert torch.equal(y_d.cpu(), ref_y.bfloat16()), f"y mismatch M={m} PACK120={pack_mode}"
+            assert torch.equal(mix_d.cpu(), ref_mix), f"mix mismatch M={m} PACK120={pack_mode}"
+            assert torch.equal(sq_d.cpu(), ref_sq), f"sq mismatch M={m} PACK120={pack_mode}"
 
-        # Guard check: invalid shape returns False without mutating output
-        mix_d.fill_(42.0)
-        assert not hc_boundary_partial_wave4_out(
-            x_d, r_d, post_d, comb_d, pre_d, w_d, ro_d, y_d, mix_d, sq_d[:-1]
-        )
-        assert (mix_d == 42.0).all()
-        print(f"  OK M={m:3d} (PACK120={os.environ['SGLANG_HCU_MHC_PACK120']})")
+            # Guard check: invalid shape returns False without mutating output
+            mix_d.fill_(42.0)
+            assert not hc_boundary_partial_wave4_out(
+                x_d, r_d, post_d, comb_d, pre_d, w_d, ro_d, y_d, mix_d, sq_d[:-1]
+            )
+            assert (mix_d == 42.0).all()
+            tile = "Rows=16" if (pack_mode == "1" and m <= 96) else ("Rows=32" if pack_mode == "1" else "wave4")
+            print(f"  OK M={m:3d} (PACK120={pack_mode}, {tile})")
 
 
 def run_sinkhorn_parity():
@@ -173,7 +175,8 @@ def run_graph_and_bench():
         be, bg = bench_eager_us(f_b), bench_graph_us(f_b)
         se, sg = bench_eager_us(f_s), bench_graph_us(f_s)
         assert torch.equal(mix, ref_mix) and torch.equal(sq, ref_sq) and torch.equal(q, ref_q)
-        tag = " (PACK120)" if m == 120 else ""
+        tile = "R16" if m <= 96 else "R32"
+        tag = f" (PK={tile})"
         print(f"  M={m:3d}{tag:10s}: boundary eager={be:6.2f}us graph={bg:6.2f}us | sinkhorn eager={se:6.2f}us graph={sg:6.2f}us")
 
 
