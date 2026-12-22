@@ -85,6 +85,7 @@ from .ops.opus import *
 from .ops.fla import *
 from .ops.ck_gdn import *
 from .ops.kvcache_metadata import fused_metadata_kernel_general
+from .ops.dsv4_gather_upconvert import dsv4_gather_upconvert_compact_k_cache_paged
 from .ops.blockwise_scaling import *
 from .utility import dtypes,fp4_utils
 from .ops.fused_rmsnorm_rope import *
