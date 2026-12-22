@@ -496,6 +496,15 @@ namespace py = pybind11;
             py::arg("B") = 0, py::arg("max_seq_pages") = 0, py::arg("page_size") = 1,       \
             py::arg("seq_len_delta") = 0, py::arg("use_swa") = false);
 
+#define DSV4_GATHER_UPCONVERT_PYBIND                                                        \
+      m.def("dsv4_gather_upconvert_compact_k_cache_paged",                                  \
+            &aiter::dsv4_gather_upconvert_compact_k_cache_paged,                            \
+            "dsv4_gather_upconvert_compact_k_cache_paged",                                  \
+            py::arg("swa_cache"), py::arg("swa_indices"), py::arg("swa_lengths"),           \
+            py::arg("extra_cache"), py::arg("extra_indices"), py::arg("extra_lengths"),     \
+            py::arg("out"), py::arg("compact_indices"), py::arg("extra_page_size"),         \
+            py::arg("reuse_group") = 1, py::arg("out_lengths") = std::nullopt);
+
 #define CPP_API_PYBIND                                                                         \
     m.def("moe_sorting_fwd",                                                                    \
           &aiter::native::moe_sorting_fwd,                                                      \

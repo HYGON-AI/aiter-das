@@ -216,6 +216,18 @@
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
+    "module_dsv4_gather_upconvert": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/dsv4_gather_upconvert_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/dsv4_gather_upconvert.cu'"
+        ],
+        "flags_extra_cc": [],
+        "flags_extra_hip": [],
+        "extra_ldflags": "None",
+        "extra_include": [],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
     "module_blockwise_scaling": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/blockwise_scaling_pybind.cu'",
@@ -918,6 +930,7 @@
             "f'{AITER_CSRC_DIR}/pybind/moe_c_w4a8_pybind.cu'",
             "f'{MOE_C_CSRC_FOR_AITER_DIR}/moe_w4a8_utils.h'",
             "f'{MOE_C_CSRC_FOR_AITER_DIR}/moe_w4a8_config.h'",
+            "f'{MOE_C_CSRC_FOR_AITER_DIR}/moe_w4a8_wasp.h'",
             "f'{MOE_C_CSRC_FOR_AITER_DIR}/moe_w4a8_opt.h'",
             "f'{AITER_CSRC_DIR}/py_itfs_moe_c/moe_c_w4a8.cu'"
         ],
