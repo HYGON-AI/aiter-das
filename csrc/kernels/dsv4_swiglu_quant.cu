@@ -1106,6 +1106,7 @@ static void fuse_silu_mul_clamp_quant_impl(
                   in, out, scale, mask_ptr, num_experts, tokens_per_expert,
                   limit_f);
             }
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
           }
         }
@@ -1303,7 +1304,8 @@ void fuse_silu_mul_clamp_quant_ep(torch::Tensor& input,
         smooth_scale, prefill_fast);
   } else {
     fuse_silu_mul_clamp_quant_impl<false>(
-        input, output, scales, limit, &mask_m, expect_m, true, use_gelu, smooth_scale);
+        input, output, scales, limit, &mask_m, expect_m, true, use_gelu,
+        smooth_scale, prefill_fast);
   }
 }
 

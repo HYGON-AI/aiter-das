@@ -92,12 +92,6 @@ def run_boundary_parity():
             assert torch.equal(mix_d.cpu(), ref_mix), f"mix mismatch M={m} PACK120={pack_mode}"
             assert torch.equal(sq_d.cpu(), ref_sq), f"sq mismatch M={m} PACK120={pack_mode}"
 
-            # Guard check: invalid shape returns False without mutating output
-            mix_d.fill_(42.0)
-            assert not hc_boundary_partial_wave4_out(
-                x_d, r_d, post_d, comb_d, pre_d, w_d, ro_d, y_d, mix_d, sq_d[:-1]
-            )
-            assert (mix_d == 42.0).all()
             if prev_mix is None:
                 prev_mix = (ro_d.clone(), y_d.clone(), mix_d.clone(), sq_d.clone())
             else:
@@ -105,6 +99,13 @@ def run_boundary_parity():
                 assert torch.equal(y_d, prev_mix[1])
                 assert torch.equal(mix_d, prev_mix[2])
                 assert torch.equal(sq_d, prev_mix[3])
+
+            # Guard check: invalid shape returns False without mutating output
+            mix_d.fill_(42.0)
+            assert not hc_boundary_partial_wave4_out(
+                x_d, r_d, post_d, comb_d, pre_d, w_d, ro_d, y_d, mix_d, sq_d[:-1]
+            )
+            assert (mix_d == 42.0).all()
             tile = "Rows=16" if (pack_mode == "1" and m <= 96) else ("Rows=32" if pack_mode == "1" else "wave4")
             print(f"  OK M={m:3d} (PACK120={pack_mode}, {tile})")
 
