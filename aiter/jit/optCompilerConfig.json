@@ -52,16 +52,25 @@
             "f'{AITER_CSRC_DIR}/kernels/silu_mul_quant_kernels.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": ["'-DENABLE_FP8'"],
+        "flags_extra_hip": [
+            "'-DENABLE_FP8'"
+        ],
         "extra_ldflags": "None",
-        "extra_include": ["f'{AITER_CSRC_DIR}/include/ck_tile'"],
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/include/ck_tile'"
+        ],
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
     "module_swiglu7_padded_quant": {
-        "srcs": ["f'{AITER_CSRC_DIR}/kernels/swiglu7_padded_quant.cu'"],
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/kernels/swiglu7_padded_quant.cu'"
+        ],
         "flags_extra_cc": [],
-        "flags_extra_hip": ["'-ffp-contract=off'", "'-fno-gpu-flush-denormals-to-zero'"],
+        "flags_extra_hip": [
+            "'-ffp-contract=off'",
+            "'-fno-gpu-flush-denormals-to-zero'"
+        ],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
@@ -111,7 +120,9 @@
             "f'{AITER_CSRC_DIR}/kernels/gelu_and_mul_eager.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": ["'-fno-gpu-flush-denormals-to-zero'"],
+        "flags_extra_hip": [
+            "'-fno-gpu-flush-denormals-to-zero'"
+        ],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
@@ -148,7 +159,7 @@
     "module_custom_all_reduce": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/custom_all_reduce_pybind.cu'",
-            "f'{AITER_CSRC_DIR}/kernels/custom_all_reduce.cu'"        
+            "f'{AITER_CSRC_DIR}/kernels/custom_all_reduce.cu'"
         ],
         "flags_extra_cc": [],
         "flags_extra_hip": [
@@ -195,7 +206,9 @@
             "f'{AITER_CSRC_DIR}/kernels/cache_kernels.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": ["'-DENABLE_FP8'"],
+        "flags_extra_hip": [
+            "'-DENABLE_FP8'"
+        ],
         "extra_ldflags": "None",
         "extra_include": [
             "f'{AITER_CSRC_DIR}/include/ck_tile'",
@@ -467,7 +480,7 @@
         "hipify": "True",
         "blob_gen_cmd": "''"
     },
-    "module_moe_utils":{
+    "module_moe_utils": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/moe_utils_pybind.cu'",
             "f'{AITER_CSRC_DIR}/kernels/topk_softmax_kernels.cu'",
@@ -475,7 +488,9 @@
             "f'{AITER_CSRC_DIR}/kernels/moe_routing_kernels.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": ["'-DENABLE_FP8'"],
+        "flags_extra_hip": [
+            "'-DENABLE_FP8'"
+        ],
         "extra_ldflags": "None",
         "extra_include": [
             "f'{AITER_CSRC_DIR}/include/ck_tile'"
@@ -496,7 +511,7 @@
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
-        "hipify":"True",
+        "hipify": "True",
         "blob_gen_cmd": "''"
     },
     "module_moe_router_topk": {
@@ -721,7 +736,9 @@
             "f'{AITER_CSRC_DIR}/pybind/attention_ck_pybind.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": ["'-O1' if get_gfx() == 'gfx946' else None"],
+        "flags_extra_hip": [
+            "'-O1' if get_gfx() == 'gfx946' else None"
+        ],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
@@ -854,7 +871,9 @@
             "'-U__CUDA_NO_HALF_CONVERSIONS__'",
             "'-ftemplate-depth=1024'"
         ],
-        "extra_ldflags": ["'-lrocblas'"],
+        "extra_ldflags": [
+            "'-lrocblas'"
+        ],
         "extra_include": [
             "f'{AITER_GRADLIB_DIR}/include/'"
         ],
@@ -876,7 +895,9 @@
             "'-ftemplate-depth=1024'",
             "'-DENABLE_TORCH_FP8' if hasattr(torch, 'float8_e4m3fn') else '' "
         ],
-        "extra_ldflags": ["'-lhipblaslt'"],
+        "extra_ldflags": [
+            "'-lhipblaslt'"
+        ],
         "extra_include": [
             "f'{AITER_GRADLIB_DIR}/include/'"
         ],
@@ -1187,7 +1208,9 @@
             "'-DENABLE_FP8'"
         ],
         "extra_ldflags": "None",
-        "extra_include": ["f'{AITER_CSRC_DIR}/opus_mqa_logits/include'"],
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/opus_mqa_logits/include'"
+        ],
         "verbose": "False",
         "hipify": "False",
         "blob_gen_cmd": "''"
@@ -1217,7 +1240,9 @@
             "f'{AITER_CSRC_DIR}/kernels/softmax_kernels.cu'"
         ],
         "flags_extra_cc": [],
-        "flags_extra_hip": ["'-fno-gpu-flush-denormals-to-zero'"],
+        "flags_extra_hip": [
+            "'-fno-gpu-flush-denormals-to-zero'"
+        ],
         "extra_ldflags": "None",
         "extra_include": [],
         "verbose": "False",
@@ -1281,6 +1306,51 @@
             "f'{AITER_CSRC_DIR}/subblock_sparse_attn/include'",
             "f'{AITER_CSRC_DIR}/subblock_sparse_attn'",
             "f'{AITER_CSRC_DIR}/subblock_sparse_attn/common'"
+        ],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
+    "module_dsv4_mhc_gfx938": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/dsv4_mhc_gfx938_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/hc_boundary_partial.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/rmsnorm_int8_sinkhorn.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'"
+        ],
+        "flags_extra_hip": [
+            "'-D__HIP_PLATFORM_AMD__=1'",
+            "'-fno-gpu-flush-denormals-to-zero'",
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/include'"
+        ],
+        "verbose": "False",
+        "blob_gen_cmd": "''"
+    },
+    "module_dsv4_swiglu_quant": {
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/dsv4_swiglu_quant_pybind.cu'",
+            "f'{AITER_CSRC_DIR}/kernels/dsv4_swiglu_quant.cu'"
+        ],
+        "flags_extra_cc": [
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'"
+        ],
+        "flags_extra_hip": [
+            "'-D__HIP_PLATFORM_AMD__=1'",
+            "'-fno-gpu-flush-denormals-to-zero'",
+            "'-Wno-unused-variable'",
+            "'-Wno-unused-parameter'"
+        ],
+        "extra_ldflags": "None",
+        "extra_include": [
+            "f'{AITER_CSRC_DIR}/include'"
         ],
         "verbose": "False",
         "blob_gen_cmd": "''"
