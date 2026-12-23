@@ -242,7 +242,7 @@ namespace
             // 先发出全部上半区读，再发独立的前八条
             // FMA；每次读返回该 channel 的两个 token 值。
             Vec2F32 upper_gate[4];
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
             const unsigned int gate_lds_address = static_cast<unsigned int>(
                 reinterpret_cast<unsigned long long>(prefix_log2 + gate_channel));
             asm volatile(
@@ -267,7 +267,7 @@ namespace
                 running = fmaf(gate_scale_log2, activated_gate[i], running);
                 lower_prefix[i] = running;
             }
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
             // 读写操作数让等待后的值成为 SSA 依赖，
             // 无需额外拷贝；核对 ISA 时注意是否提前消费 VGPR。
             asm volatile("s_waitcnt lgkmcnt(0)"
@@ -301,7 +301,7 @@ namespace
         if (owns_beta)
         {
             unsigned int beta_ready;
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
             asm volatile("s_waitcnt vmcnt(0)\n\tv_mov_b32 %0, %1"
                          : "=v"(beta_ready) : "v"(beta_raw) : "memory");
 #else

@@ -52,8 +52,8 @@ try:
     print(f"AITER_CSRC  : {AITER_CSRC_DIR}")
 except Exception as e:
     print(f"AITER_CSRC  : ERROR {e}"); sys.exit(1)
-if "gfx936" not in arch:
-    print("WARN: 当前设备不是 gfx936，HCU 路径不受支持"); 
+if not arch.startswith(("gfx936", "gfx938")):
+    print("WARN: FlashKDA HCU 要求 gfx936 或 gfx938")
 if str(torch.__version__).split(".")[:2] >= ["2", "11"]:
     print("WARN: 该内核验证基线是 torch 2.9 / triton 3.5；当前 torch 更新，"
           "若 test_fwd 数值不过，请改用 DTK 配套索引安装的 torch")
