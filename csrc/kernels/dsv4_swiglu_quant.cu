@@ -309,7 +309,7 @@ __global__ void swiglu_clamp_quant_kernel(
     // 2D path with a device-side row count: the grid is launched at a
     // host-side upper bound; each block clamps itself to the real total.
     int64_t valid = mask_m[0];
-    valid = valid < 0 ? 0 : valid;
+    valid = valid < 0 ? 0 : (valid > tokens_per_expert ? tokens_per_expert : valid);
     token_end = valid;
     token_stride = gridDim.x;
   }
@@ -407,7 +407,7 @@ __global__ void swiglu_clamp_quant_scalar_kernel(
     // 2D path with a device-side row count: the grid is launched at a
     // host-side upper bound; each block clamps itself to the real total.
     int64_t valid = mask_m[0];
-    valid = valid < 0 ? 0 : valid;
+    valid = valid < 0 ? 0 : (valid > tokens_per_expert ? tokens_per_expert : valid);
     token_end = valid;
     token_stride = gridDim.x;
   }
@@ -820,6 +820,7 @@ static bool try_launch_swiglu_clamp_quant_2304(
         <<<grid.x, threads, 0, stream>>>(
             in, out, scale, nullptr, 0, rows, limit);
   }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
   return true;
 }
 #endif
@@ -847,6 +848,7 @@ void launch_swiglu_clamp_quant(
               input.data_ptr<c10::BFloat16>(), smooth_scale,
               output.data_ptr<int8_t>(), scales.data_ptr<float>(),
               limit, tokens_per_expert, mask_m);
+      C10_CUDA_KERNEL_LAUNCH_CHECK();
       return;
     }
   }
@@ -937,6 +939,7 @@ void launch_swiglu_clamp_quant(
             tokens_per_expert,
             mask_m);
   }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
 template <bool round_silu>
@@ -1219,7 +1222,7 @@ static void fuse_silu_mul_clamp_quant_impl(
               scales,
               d,
               limit_f,
-              0,
+              num_tokens,
               mask_ptr,
               grid,
               stream);
@@ -1231,7 +1234,7 @@ static void fuse_silu_mul_clamp_quant_impl(
               scales,
               d,
               limit_f,
-              0,
+              num_tokens,
               mask_ptr,
               grid,
               stream);
@@ -1243,7 +1246,7 @@ static void fuse_silu_mul_clamp_quant_impl(
               scales,
               d,
               limit_f,
-              0,
+              num_tokens,
               mask_ptr,
               grid,
               stream);
@@ -1255,7 +1258,7 @@ static void fuse_silu_mul_clamp_quant_impl(
               scales,
               d,
               limit_f,
-              0,
+              num_tokens,
               mask_ptr,
               grid,
               stream);

@@ -1,6 +1,10 @@
 # Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
-"""Preallocated gfx938 mHC ops (LightOp PR #261 + packed120/q11 patch)."""
+"""Preallocated gfx938 mHC ops (LightOp PR #261 + packed120/q11 patch).
+
+Packed-weight caching requires explicit SGLANG_HCU_MHC_PACK120=1 (frozen weights).
+Use clear_mhc_packed_weight_cache() or refresh_mhc_packed_weight(w) on updates.
+"""
 
 from ..jit import core
 
@@ -58,7 +62,21 @@ def rmsnorm_int8_sinkhorn_out(
     )
 
 
+def clear_mhc_packed_weight_cache() -> None:
+    """Clear cached packed mHC weights (call before eager weight reload)."""
+    mod = _MOD if _MOD is not None else _get_mod()
+    mod.clear_mhc_packed_weight_cache()
+
+
+def refresh_mhc_packed_weight(weight) -> bool:
+    """Repack and overwrite the cached mHC buffer in place for graph replay."""
+    mod = _MOD if _MOD is not None else _get_mod()
+    return mod.refresh_mhc_packed_weight(weight)
+
+
 __all__ = [
     "hc_boundary_partial_wave4_out",
     "rmsnorm_int8_sinkhorn_out",
+    "clear_mhc_packed_weight_cache",
+    "refresh_mhc_packed_weight",
 ]

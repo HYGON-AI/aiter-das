@@ -13,6 +13,8 @@ bool hc_boundary_partial_wave4_out(
     const std::optional<at::Tensor>& pre, const at::Tensor& w,
     const std::optional<at::Tensor>& out, const std::optional<at::Tensor>& y,
     const at::Tensor& mix, const at::Tensor& sq);
+void clear_mhc_packed_weight_cache();
+bool refresh_mhc_packed_weight(const at::Tensor& weight);
 }  // namespace hc_boundary_v3
 
 namespace rms_int8_sinkhorn {
@@ -30,6 +32,9 @@ bool rmsnorm_int8_sinkhorn_out(
           py::arg("x"), py::arg("residual"), py::arg("post"), py::arg("comb"),                \
           py::arg("pre"), py::arg("weight"), py::arg("residual_out"), py::arg("y"),           \
           py::arg("part_mix"), py::arg("part_sq"));                                           \
+    m.def("clear_mhc_packed_weight_cache", &aiter::hc_boundary_v3::clear_mhc_packed_weight_cache); \
+    m.def("refresh_mhc_packed_weight", &aiter::hc_boundary_v3::refresh_mhc_packed_weight,         \
+          py::arg("weight"));                                                               \
     m.def("rmsnorm_int8_sinkhorn_out", &aiter::rms_int8_sinkhorn::rmsnorm_int8_sinkhorn_out,   \
           py::arg("x"), py::arg("weight"), py::arg("part_mix"), py::arg("part_sq"),           \
           py::arg("hc_scale"), py::arg("hc_base"), py::arg("out_norm"), py::arg("out_q"),     \

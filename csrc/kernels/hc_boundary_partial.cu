@@ -466,33 +466,48 @@ __global__ __launch_bounds__(Rows * 8) void hc_boundary_packed_verify(
 #endif
 }
 
-// A captured graph holds raw device pointers. Keep both source and packed
-// storage alive for the worker lifetime. Never evict entries used by graphs.
-// Versionless inference tensors require an explicit immutable-weight contract.
-static Tensor packed_weight(const Tensor &weight, hipStream_t stream) {
-  // Retain the original switch name for deployed workers. The cached
-  // permutation depends only on the weight, never on M or the EP group.
-  const char *mode = std::getenv("SGLANG_HCU_MHC_PACK120");
-  const bool tracked = !weight.is_inference();
-  if (mode ? std::string_view(mode) != "1" : !tracked) return {};
+struct CacheEntry {
+  Tensor original;
+  Tensor packed;
+  const void *address;
+  int64_t version;
+};
 
-  struct Entry {
-    Tensor original;
-    Tensor packed;
-    const void *address;
-    int64_t version;
-  };
+static std::mutex &cache_mutex() {
   static std::mutex lock;
-  static std::vector<Entry> entries;
-  std::lock_guard<std::mutex> hold(lock);
+  return lock;
+}
+
+static std::vector<CacheEntry> &cache_entries() {
+  static std::vector<CacheEntry> entries;
+  return entries;
+}
+
+static Tensor pack_weight_tensor(const Tensor &weight) {
+  // [n, residual, slice, a, b, c, d] -> [slice, residual, a, c, n, b, d].
+  // The last two axes give each float4 channels (0, 1, 8, 9) of its group.
+  at::NoGradGuard no_grad;
+  return weight.view({24, 4, 80, 4, 2, 4, 2}).permute({2, 1, 3, 5, 0, 4, 6}).contiguous();
+}
+
+// A captured graph holds raw device pointers. Opt-in only via
+// SGLANG_HCU_MHC_PACK120=1 for frozen-weight inference paths. Call
+// clear_mhc_packed_weight_cache() before reloading weights in eager mode, or
+// refresh_mhc_packed_weight(weight) to update cached buffers in place for
+// already-captured graphs.
+static Tensor packed_weight(const Tensor &weight, hipStream_t stream) {
+  const char *mode = std::getenv("SGLANG_HCU_MHC_PACK120");
+  if (!mode || std::string_view(mode) != "1") return {};
+
+  const bool tracked = !weight.is_inference();
+  std::lock_guard<std::mutex> hold(cache_mutex());
+  auto &entries = cache_entries();
   int count = 0;
   const auto version = tracked ? weight._version() : int64_t(-1);
   for (const auto &item : entries) {
     if (item.original.device() != weight.device()) continue;
     ++count;
     if (item.address != weight.data_ptr()) continue;
-    // Never refresh an existing graph's buffer in place. New or changed
-    // weights at a cached address can always use the ordinary wave4 path.
     if (item.version != version || !item.original.is_alias_of(weight) ||
         item.original.data_ptr() != item.address)
       return {};
@@ -502,14 +517,42 @@ static Tensor packed_weight(const Tensor &weight, hipStream_t stream) {
   hipStreamCaptureStatus capture;
   C10_CUDA_CHECK(hipStreamIsCapturing(stream, &capture));
   if (capture != hipStreamCaptureStatusNone) return {};
-  // [n, residual, slice, a, b, c, d] -> [slice, residual, a, c, n, b, d].
-  // The last two axes give each float4 channels (0, 1, 8, 9) of its group.
-  at::NoGradGuard no_grad;
-  auto packed = weight.view({24, 4, 80, 4, 2, 4, 2}).permute({2, 1, 3, 5, 0, 4, 6}).contiguous();
+  auto packed = pack_weight_tensor(weight);
   // Warm-up and capture can use different streams. Publish only ready data.
   C10_CUDA_CHECK(hipStreamSynchronize(stream));
   entries.push_back({weight, packed, weight.data_ptr(), version});
   return packed;
+}
+
+static void clear_cache() {
+  std::lock_guard<std::mutex> hold(cache_mutex());
+  cache_entries().clear();
+}
+
+static bool refresh_weight(const Tensor &weight, hipStream_t stream) {
+  if (!weight.is_cuda() || !weight.is_contiguous() ||
+      weight.scalar_type() != torch::kFloat32 || weight.dim() != 2 ||
+      weight.size(0) != 24 || weight.size(1) != 20480)
+    return false;
+  hipStreamCaptureStatus capture;
+  C10_CUDA_CHECK(hipStreamIsCapturing(stream, &capture));
+  if (capture != hipStreamCaptureStatusNone) return false;
+
+  const bool tracked = !weight.is_inference();
+  const auto version = tracked ? weight._version() : int64_t(-1);
+  std::lock_guard<std::mutex> hold(cache_mutex());
+  for (auto &item : cache_entries()) {
+    if (item.original.device() != weight.device()) continue;
+    if (item.address != weight.data_ptr()) continue;
+    if (!item.original.is_alias_of(weight) || item.original.data_ptr() != item.address)
+      continue;
+    auto repacked = pack_weight_tensor(weight);
+    item.packed.copy_(repacked);
+    C10_CUDA_CHECK(hipStreamSynchronize(stream));
+    item.version = version;
+    return true;
+  }
+  return false;
 }
 }  // namespace packed_verify
 
@@ -625,6 +668,17 @@ bool hc_boundary_partial_wave4_out(
   }
   C10_CUDA_KERNEL_LAUNCH_CHECK();
   return true;
+}
+
+void clear_mhc_packed_weight_cache() {
+  packed_verify::clear_cache();
+}
+
+bool refresh_mhc_packed_weight(const at::Tensor &weight) {
+  if (!weight.is_cuda()) return false;
+  const at::cuda::OptionalCUDAGuard device_guard(weight.device());
+  const auto stream = at::cuda::getCurrentCUDAStream();
+  return packed_verify::refresh_weight(weight, stream);
 }
 } // namespace hc_boundary_v3
 } // namespace aiter

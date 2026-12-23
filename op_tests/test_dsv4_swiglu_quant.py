@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import torch
 
@@ -128,7 +129,56 @@ def run_graph_and_bench():
         print(f"{name:28s} {lo_e:8.2f} {ai_e:8.2f} {ai_e/lo_e:8.3f} {lo_g:8.2f} {ai_g:8.2f} {ai_g/lo_g:8.3f}")
 
 
+
+
+def run_dense_mask_bounds_regression():
+    print("=== Dense Mask Bounds Regression (OOB Sentinel) ===")
+    pad = 8
+    cases = [
+        ("fast_d2304", HIDDEN, None, "0"),
+        ("vec_fallback_smooth", HIDDEN, True, "0"),
+        ("vec_fallback_legacy", HIDDEN, None, "1"),
+        ("scalar_fallback_d2305", 2305, None, "0"),
+    ]
+    for name, d, use_smooth, legacy in cases:
+        old_legacy = os.environ.get("LIGHTOP_SWIGLU_CLAMP_QUANT_LEGACY")
+        os.environ["LIGHTOP_SWIGLU_CLAMP_QUANT_LEGACY"] = legacy
+        try:
+            for cap in (1, 4):
+                torch.manual_seed(740 + cap + d)
+                x = torch.randn((cap, 2 * d), device="cuda", dtype=torch.bfloat16) * 1.5
+                smooth = torch.ones(d, device="cuda", dtype=torch.float32) if use_smooth else None
+                q_ref, s_ref = ref_swiglu_clamp_int8(x, LIMIT, True)
+                for n in (-1, 0, cap, cap + 3):
+                    q_buf = torch.full((cap + pad, d), -128, dtype=torch.int8, device="cuda")
+                    s_buf = torch.full((cap + pad, 1), -1.0, dtype=torch.float32, device="cuda")
+                    mask = torch.tensor([n], dtype=torch.int32, device="cuda")
+                    ai_sq.fuse_silu_mul_clamp_quant(
+                        x,
+                        LIMIT,
+                        output=q_buf[:cap],
+                        scales=s_buf[:cap],
+                        smooth_scale=smooth,
+                        num_local_tokens_tensor=mask,
+                        round_silu=True,
+                    )
+                    torch.cuda.synchronize()
+                    assert (q_buf[cap:] == -128).all(), f"OOB q write in {name} cap={cap} n={n}"
+                    assert (s_buf[cap:] == -1.0).all(), f"OOB scale write in {name} cap={cap} n={n}"
+                    eff = max(0, min(n, cap))
+                    if eff > 0:
+                        mq = int((q_buf[:eff].int() - q_ref[:eff].int()).abs().max().item())
+                        ms = float((s_buf[:eff] - s_ref[:eff]).abs().max().item())
+                        assert mq <= 1 and ms < 1e-4, f"parity fail {name} cap={cap} n={n}: q={mq} s={ms}"
+        finally:
+            if old_legacy is None:
+                os.environ.pop("LIGHTOP_SWIGLU_CLAMP_QUANT_LEGACY", None)
+            else:
+                os.environ["LIGHTOP_SWIGLU_CLAMP_QUANT_LEGACY"] = old_legacy
+        print(f"  OK {name}")
+
 if __name__ == "__main__":
     run_parity()
+    run_dense_mask_bounds_regression()
     run_graph_and_bench()
     sys.exit(0)

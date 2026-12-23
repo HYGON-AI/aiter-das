@@ -9,7 +9,9 @@ import sys
 import torch
 
 from aiter.ops.dsv4_mhc_gfx938 import (
+    clear_mhc_packed_weight_cache,
     hc_boundary_partial_wave4_out,
+    refresh_mhc_packed_weight,
     rmsnorm_int8_sinkhorn_out,
 )
 
@@ -57,9 +59,11 @@ def bench_graph_us(fn, reps: int = 20, iters: int = 30) -> float:
 def run_boundary_parity():
     print("=== mHC Boundary Partial Wave4 Parity ===")
     for m in (6, 96, 120, 192):
+        clear_mhc_packed_weight_cache()
+        prev_mix = None
         for pack_mode in ("0", "1"):
             os.environ["SGLANG_HCU_MHC_PACK120"] = pack_mode
-            gen = torch.Generator().manual_seed(261 + m + int(pack_mode))
+            gen = torch.Generator().manual_seed(261 + m)
             x = torch.randint(-2, 3, (m, H), generator=gen).float()
             res = torch.randint(-2, 3, (m, 4, H), generator=gen).float()
             post = torch.full((m, 4), 0.5)
@@ -94,6 +98,13 @@ def run_boundary_parity():
                 x_d, r_d, post_d, comb_d, pre_d, w_d, ro_d, y_d, mix_d, sq_d[:-1]
             )
             assert (mix_d == 42.0).all()
+            if prev_mix is None:
+                prev_mix = (ro_d.clone(), y_d.clone(), mix_d.clone(), sq_d.clone())
+            else:
+                assert torch.equal(ro_d, prev_mix[0])
+                assert torch.equal(y_d, prev_mix[1])
+                assert torch.equal(mix_d, prev_mix[2])
+                assert torch.equal(sq_d, prev_mix[3])
             tile = "Rows=16" if (pack_mode == "1" and m <= 96) else ("Rows=32" if pack_mode == "1" else "wave4")
             print(f"  OK M={m:3d} (PACK120={pack_mode}, {tile})")
 
@@ -174,14 +185,95 @@ def run_graph_and_bench():
 
         be, bg = bench_eager_us(f_b), bench_graph_us(f_b)
         se, sg = bench_eager_us(f_s), bench_graph_us(f_s)
-        assert torch.equal(mix, ref_mix) and torch.equal(sq, ref_sq) and torch.equal(q, ref_q)
+        x.normal_()
+        res.normal_()
+        ro.zero_(); y.zero_(); mix.zero_(); sq.zero_()
+        norm.zero_(); q.zero_(); deq.zero_(); pre_o.zero_(); post_o.zero_(); comb_o.zero_()
+        assert hc_boundary_partial_wave4_out(x, res, post, comb, pre, w, ro, y, mix, sq)
+        assert rmsnorm_int8_sinkhorn_out(y, nw, mix, sq, sc, base, norm, q, deq, pre_o, post_o, comb_o, EPS, EPS, EPS)
+        torch.cuda.synchronize()
+        er = (ro.clone(), y.clone(), mix.clone(), sq.clone(), norm.clone(), q.clone(), deq.clone(), pre_o.clone(), post_o.clone(), comb_o.clone())
+        gb = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(gb):
+            f_b()
+            f_s()
+        ro.zero_(); y.zero_(); mix.zero_(); sq.zero_()
+        norm.zero_(); q.zero_(); deq.zero_(); pre_o.zero_(); post_o.zero_(); comb_o.zero_()
+        gb.replay()
+        torch.cuda.synchronize()
+        for t_got, t_ref in zip((ro, y, mix, sq, norm, q, deq, pre_o, post_o, comb_o), er):
+            assert torch.equal(t_got, t_ref), f"graph replay mismatch M={m}" 
         tile = "R16" if m <= 96 else "R32"
         tag = f" (PK={tile})"
         print(f"  M={m:3d}{tag:10s}: boundary eager={be:6.2f}us graph={bg:6.2f}us | sinkhorn eager={se:6.2f}us graph={sg:6.2f}us")
 
 
+
+
+def run_weight_update_regression():
+    print("\n=== mHC Packed Weight Update Regression ===")
+    m = 6
+    x = torch.zeros((m, H), device="cuda", dtype=torch.bfloat16)
+    res = torch.ones((m, 4, H), device="cuda", dtype=torch.bfloat16)
+    post = torch.full((m, 4), 0.5, device="cuda")
+    comb = torch.eye(4, device="cuda").unsqueeze(0).expand(m, 4, 4).contiguous()
+    pre = torch.full((m, 4), 0.25, device="cuda")
+    ro = torch.empty_like(res)
+    y = torch.empty_like(x)
+    mix = torch.empty(S, m, 24, device="cuda")
+    sq = torch.empty(S, m, device="cuda")
+
+    old_env = os.environ.pop("SGLANG_HCU_MHC_PACK120", None)
+    try:
+        clear_mhc_packed_weight_cache()
+        w = torch.zeros((24, 4 * H), device="cuda", dtype=torch.float32)
+        assert hc_boundary_partial_wave4_out(x, res, post, comb, pre, w, ro, y, mix, sq)
+        assert float(mix[0, 0, 0].item()) == 0.0
+        w.data.copy_(torch.ones_like(w))
+        assert hc_boundary_partial_wave4_out(x, res, post, comb, pre, w, ro, y, mix, sq)
+        assert float(mix[0, 0, 0].item()) == 256.0, f"default unset cached stale weight: {mix[0, 0, 0].item()}"
+        print("  OK default unset (no silent caching on .data.copy_)")
+
+        os.environ["SGLANG_HCU_MHC_PACK120"] = "1"
+        clear_mhc_packed_weight_cache()
+        w = torch.zeros((24, 4 * H), device="cuda", dtype=torch.float32)
+        assert hc_boundary_partial_wave4_out(x, res, post, comb, pre, w, ro, y, mix, sq)
+        assert float(mix[0, 0, 0].item()) == 0.0
+        w.data.copy_(torch.ones_like(w))
+        clear_mhc_packed_weight_cache()
+        assert hc_boundary_partial_wave4_out(x, res, post, comb, pre, w, ro, y, mix, sq)
+        assert float(mix[0, 0, 0].item()) == 256.0, f"eager clear failed: {mix[0, 0, 0].item()}"
+        print("  OK PACK120=1 eager clear_mhc_packed_weight_cache()")
+
+        clear_mhc_packed_weight_cache()
+        w = torch.zeros((24, 4 * H), device="cuda", dtype=torch.float32)
+        assert hc_boundary_partial_wave4_out(x, res, post, comb, pre, w, ro, y, mix, sq)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            hc_boundary_partial_wave4_out(x, res, post, comb, pre, w, ro, y, mix, sq)
+        mix.fill_(-1.0)
+        g.replay()
+        torch.cuda.synchronize()
+        assert float(mix[0, 0, 0].item()) == 0.0
+        w.data.copy_(torch.ones_like(w))
+        assert refresh_mhc_packed_weight(w) is True
+        ro.zero_(); y.zero_(); mix.fill_(-1.0); sq.fill_(-1.0)
+        g.replay()
+        torch.cuda.synchronize()
+        assert float(mix[0, 0, 0].item()) == 256.0, f"graph refresh failed: {mix[0, 0, 0].item()}"
+        assert float(ro[0, 0, 0].item()) == 1.0 and float(sq[0, 0].item()) == 256.0
+        print("  OK PACK120=1 graph replay + refresh_mhc_packed_weight()")
+    finally:
+        clear_mhc_packed_weight_cache()
+        if old_env is None:
+            os.environ.pop("SGLANG_HCU_MHC_PACK120", None)
+        else:
+            os.environ["SGLANG_HCU_MHC_PACK120"] = old_env
+
 if __name__ == "__main__":
     run_boundary_parity()
     run_sinkhorn_parity()
+    run_weight_update_regression()
     run_graph_and_bench()
     sys.exit(0)
