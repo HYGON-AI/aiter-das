@@ -5,9 +5,11 @@ Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 # CustomAllreduce 用法与性能
 
+本文以 staging 表示通信暂存，以 host fallback 表示主机侧选择的回退路径。
+
 本文是普通CustomAllreduce（CAR）的统一入口，提供当前用法、默认配置、最新性能和精度范围。
 CAR对组内各rank的张量逐元素求SUM，返回同形状、同dtype的新张量，输入保持不变。
-本文覆盖未量化AllReduce；INT8/FP8 的原始位收集见[Custom AllGather](custom_all_gather.md)，数值求和分片见[Custom ReduceScatter](custom_reduce_scatter.md)，其他接口见[通信接口说明](communication_ops.md)，量化通信见[Quick AllReduce](quick_all_reduce.md)。HCU的PyTorch设备名仍为`cuda`。
+本文主要覆盖未量化 AllReduce，并列出 per-token INT8 融合入口。INT8/FP8 的原始位收集见[Custom AllGather](custom_all_gather.md)，数值求和分片见[Custom ReduceScatter](custom_reduce_scatter.md)，其他接口见[通信接口说明](communication_ops.md)，量化通信见[Quick AllReduce](quick_all_reduce.md)。HCU的PyTorch设备名仍为`cuda`。
 
 - [默认配置与自动分派](#默认分派与配置)
 - [接口与输入条件](#接口与输入条件)
@@ -62,6 +64,7 @@ y = ca.custom_all_reduce(x, use_new=True, open_fp8_quant=False)
 | `should_custom_ar(x)` | 检查 CAR 是否启用以及大小、布局、拓扑等准入条件；调用方仍需保证设备和 dtype 合法 |
 | `custom_all_reduce(x)` | 自动分配输出；不满足准入时返回 `None`，调用方负责回退 |
 | `all_reduce(x, out=out)` | 可复用预分配输出；绕过上层准入判断，使用前自行检查输入，输出须同设备、同形状、同 dtype，且不与输入重叠 |
+| `custom_fused_ar_rms_quant(..., quant_dtype=torch.int8)` | 返回 per-token INT8、残差及 FP32 scale。组级入口使用 `quant_type="per_token_int8"` |
 | `capture()` | 包裹 `torch.cuda.graph(...)`，管理 CAR 的捕获状态和缓冲区注册 |
 | `close()` | 释放 CAR 资源；调用前等待所有相关 GPU 工作完成并释放引用它的 Graph |
 
@@ -77,6 +80,8 @@ y = ca.custom_all_reduce(x, use_new=True, open_fp8_quant=False)
 优先级为：**显式 `max_size`（字节） > 容量环境变量（MiB） > 128 MiB**。显式参数不会乘二，也不会被环境变量覆盖。普通 AR 实际上限仍是 `min(B // 2, L)`；超过时 `should_custom_ar()` 返回 `False`、`custom_all_reduce()` 返回 `None`，由调用方选择 RCCL 等回退后端。只增大 L 不会扩容，只增大 B 也不会提高默认64MiB门限。
 
 默认 B=128MiB 保持普通 AR、RS、AR+RMS 的64MiB范围。input=B、meta=2B+Signal，另有8MiB rank_data；默认请求约392MiB，而非此前1GiB容量的约3080MiB。native池不完整计入PyTorch的`memory_allocated()`；启用LL/LL128还可能分配额外scratch。
+
+组级 per-token INT8 融合沿用 64 MiB 准入上限，单 rank 输入必须严格小于 64 MiB，并通过 `should_custom_ar` 检查。未准入的合法输入走 host fallback，返回相同的输出 dtype 和 scale shape。
 
 共享接口仍有各自容量约束：AllGather完整输出最多B/2（默认64MiB，单rank输入最多64MiB/TP）；QK/RoPE的copy-in QKV及MHC调用方使用的staging也受B限制。它们不保证自动回退。需要原有大容量时可显式传`max_size=1 << 30`，或在构造前设置`AITER_AR_BUFFER_SIZE_MB=1024`。显式`prefill_support=True`的AR检查也从原默认512MiB降为64MiB。
 

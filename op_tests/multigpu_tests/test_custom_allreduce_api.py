@@ -785,15 +785,219 @@ def run_ar_precision(args):
         dist.destroy_process_group()
 
 
+def run_int8_aliases():
+    from aiter.dist.communication_op import _canonical_fused_ar_rms_quant_type
+    from aiter.ops.enum import QuantType
+
+    for alias in ('per_token_int8', 'int8', 'per-token-int8', 'int8_per_token'):
+        assert _canonical_fused_ar_rms_quant_type(alias) == 'per_token_int8'
+    assert _canonical_fused_ar_rms_quant_type(QuantType.per_Token) == 'per_token'
+
+    # Reject enum-like objects instead of treating their name or value as a string alias.
+    class UnsupportedInt8:
+        value = 'per_token_int8'
+
+    for unsupported in (UnsupportedInt8(), QuantType.No):
+        try:
+            _canonical_fused_ar_rms_quant_type(unsupported)
+        except ValueError as error:
+            assert 'QuantType does not support INT8' in str(error)
+        else:
+            raise AssertionError('unsupported enum accepted')
+    print('PASS INT8 aliases and enum error', flush=True)
+
+
+def run_int8(args):
+    from aiter.dist.communication_op import (
+        tensor_model_parallel_fused_allreduce_rmsnorm_quant as fused_quant,
+    )
+    from aiter.dist.parallel_state import (
+        destroy_distributed_environment,
+        destroy_model_parallel,
+        get_tp_group,
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+
+    rank, local, world = (int(os.environ[k]) for k in ('RANK', 'LOCAL_RANK', 'WORLD_SIZE'))
+    torch.cuda.set_device(local)
+    device = torch.device('cuda', local)
+    arch = torch.cuda.get_device_properties(device).gcnArchName.split(':')[0]
+    if args.int8_arch is not None:
+        assert arch == args.int8_arch, (arch, args.int8_arch)
+    init_distributed_environment(world_size=world, rank=rank, local_rank=local)
+    try:
+        initialize_model_parallel(tensor_model_parallel_size=world)
+        tp = get_tp_group()
+        comm = tp.device_communicator
+        ca = comm.ca_comm
+        assert ca is not None and not ca.disabled
+        eps = 1e-6
+
+        def inputs(rows, width, dtype, delta=0.0):
+            base = (torch.arange(width, device=device) % 29).float() / 16 - 0.75
+            row = (torch.arange(rows, device=device) % 8).float().unsqueeze(1) / 16
+            base = base + row + delta
+            x = (base + rank / 8).to(dtype)
+            w = ((torch.arange(width, device=device) % 7).float() / 8 + 0.5).to(dtype)
+            residual = torch.full_like(x, 0.127)
+            # Inputs sum exactly in FP16 and BF16. Residual addition
+            # exercises the FP32 accumulator with a non-binary fraction.
+            summed = (base * world + world * (world - 1) / 16).to(dtype).float()
+            return x, residual, w, summed
+
+        def check_metadata(result, x, mirror):
+            assert result is not None and len(result) == (4 if mirror else 3)
+            q, r, scale = result[:3]
+            assert q.dtype == torch.int8 and q.shape == x.shape
+            assert r.dtype == x.dtype and r.shape == x.shape
+            assert scale.dtype == torch.float32 and scale.shape == x.shape[:-1] + (1,)
+            assert scale.is_contiguous()
+            if mirror:
+                assert result[3].dtype == x.dtype and result[3].shape == x.shape
+
+        def check_reference(result, x, summed, residual, w, gemma, mirror=True):
+            check_metadata(result, x, mirror)
+            q, r, scale = result[:3]
+            z = summed + residual.float()
+            norm = z * torch.rsqrt(z.square().mean(-1, keepdim=True) + eps)
+            norm = norm * (w.float() + int(gemma))
+            amax = norm.abs().amax(-1, keepdim=True)
+            ref_scale = torch.where(amax == 0, 1.0, amax / 127.0)
+            torch.testing.assert_close(scale, ref_scale, rtol=2e-5, atol=1e-8)
+            torch.testing.assert_close(r, z.to(x.dtype), rtol=0, atol=0)
+            assert torch.all((q.float() * scale - norm).abs() <= ref_scale + 1e-6)
+            if mirror:
+                check(result[3], norm.to(x.dtype), x.dtype, 'int8/mirror')
+
+        def invoke_fused(x, residual, w, gemma=False, mirror=True, *, log=False):
+            admitted = ca.should_custom_ar(x)
+            assert admitted, (x.shape, x.dtype, rank)
+            with patch.object(ca, 'custom_fused_ar_rms_quant', wraps=ca.custom_fused_ar_rms_quant) as launch:
+                result = fused_quant(x, residual, w, eps, quant_type='per_token_int8',
+                                     gemma_norm=gemma, emit_bf16=mirror)
+                assert launch.call_count == 1
+                assert launch.call_args.kwargs['quant_dtype'] == torch.int8
+            if log and rank == 0:
+                print(f'{arch} TP{world} {x.dtype} shape={tuple(x.shape)} gemma={gemma} '
+                      'should_custom_ar=True path=fused', flush=True)
+            return result
+
+        case = args.int8_case
+        if case in ('all', 'matrix'):
+            rows_to_check = (1, 3, 65, 96, 97, 128, 160, 161, 256, 512, 1024)
+            for dtype in (torch.float16, torch.bfloat16):
+                for width in (4096, 5120, 7168, 8192):
+                    max_rows = (64 * 1024 * 1024 - 1) // (2 * width)
+                    for rows in (*rows_to_check, max_rows):
+                        x, residual, w, summed = inputs(rows, width, dtype)
+                        for gemma in (False, True):
+                            result = invoke_fused(x, residual, w, gemma, log=True)
+                            check_reference(result, x, summed, residual, w, gemma)
+                            del result
+        if case in ('all', 'fallback'):
+            for gemma in (False, True):
+                x, residual, w, summed = inputs(65, 7168, torch.bfloat16)
+                fused = invoke_fused(x, residual, w, gemma)
+                with patch.object(ca, 'should_custom_ar', return_value=False), patch.object(
+                    comm, 'qr_comm', None
+                ), patch.object(ca, 'custom_fused_ar_rms_quant') as launch:
+                    fallback = fused_quant(x, residual, w, eps, quant_type='per_token_int8',
+                                           gemma_norm=gemma, emit_bf16=True)
+                    launch.assert_not_called()
+                check_reference(fallback, x, summed, residual, w, gemma)
+                fq, _, fs, _ = fused
+                hq, _, hs, _ = fallback
+                assert torch.all((fq.float() * fs - hq.float() * hs).abs() <= hs + 1e-6)
+            if rank == 0:
+                print('should_custom_ar=False (forced) path=host_fallback', flush=True)
+        if case in ('all', 'special'):
+            x = torch.zeros((1, 4096), device=device, dtype=torch.bfloat16)
+            residual = torch.zeros_like(x)
+            w = torch.ones_like(x[0])
+            results = [invoke_fused(x, residual, w)]
+            with patch.object(ca, 'should_custom_ar', return_value=False):
+                results.append(fused_quant(x, residual, w, eps, quant_type='int8', emit_bf16=True))
+            for result in results:
+                check_metadata(result, x, True)
+                assert torch.all(result[0] == 0) and torch.all(result[2] == 1)
+
+            residual.fill_(1)
+            w[:4] = torch.tensor([float('nan'), float('inf'), -float('inf'), 1.0],
+                                 device=device, dtype=w.dtype)
+            results = [invoke_fused(x, residual, w)]
+            with patch.object(ca, 'should_custom_ar', return_value=False):
+                results.append(fused_quant(x, residual, w, eps, quant_type='int8', emit_bf16=True))
+            expected = torch.tensor([0, 127, -127, 0], device=device, dtype=torch.int8)
+            for result in results:
+                check_metadata(result, x, True)
+                torch.testing.assert_close(result[0][0, :4], expected)
+                assert torch.all(torch.isposinf(result[2]))
+        if case in ('all', 'compile'):
+            x, residual, w, summed = inputs(3, 4096, torch.bfloat16)
+            for mirror in (False, True):
+                def fn(a, b, c):
+                    return fused_quant(a, b, c, eps, quant_type='per-token-int8', emit_bf16=mirror)
+
+                compiled = torch.compile(fn, fullgraph=True)
+                check_reference(compiled(x, residual, w), x, summed, residual, w, False, mirror)
+        if case in ('all', 'graph'):
+            x, residual, w, summed = inputs(65, 7168, torch.bfloat16)
+            warm = invoke_fused(x, residual, w)
+            check_reference(warm, x, summed, residual, w, False)
+            torch.cuda.synchronize()
+            dist.barrier(group=tp.cpu_group)
+            graph = torch.cuda.CUDAGraph()
+            with ca.capture():
+                placeholder = fused_quant(x, residual, w, eps, quant_type='int8', emit_bf16=True)
+                check_metadata(placeholder, x, True)
+                assert torch.all(placeholder[0] == 0)
+                with torch.cuda.graph(graph):
+                    captured = fused_quant(x, residual, w, eps, quant_type='int8', emit_bf16=True)
+            for delta in (0.0, 0.5, 0.125):
+                changed, _, _, summed = inputs(65, 7168, torch.bfloat16, delta=delta)
+                x.copy_(changed)
+                graph.replay()
+                check_reference(captured, x, summed, residual, w, False)
+                torch.cuda.synchronize()
+                dist.barrier(group=tp.cpu_group)
+            del graph
+        if case in ('all', 'arch'):
+            x, residual, w, summed = inputs(1, 4096, torch.bfloat16)
+            check_reference(invoke_fused(x, residual, w), x, summed, residual, w, False)
+            for scheme in ('per_token', 'per_group'):
+                if arch == 'gfx936':
+                    try:
+                        fused_quant(x, residual, w, eps, quant_type=scheme)
+                    except ValueError as error:
+                        assert 'Fused FP8 quantization is unsupported on gfx936' in str(error)
+                    else:
+                        raise AssertionError(f'{scheme} accepted on gfx936')
+                else:
+                    q, _, scale = fused_quant(x, residual, w, eps, quant_type=scheme)
+                    assert q.dtype == torch.float8_e4m3fn
+                    assert scale.shape == (1, 1 if scheme == 'per_token' else 32)
+        torch.cuda.synchronize()
+        dist.barrier(group=tp.cpu_group)
+        if rank == 0:
+            print(f'PASS INT8 {case} {arch} TP{world}', flush=True)
+    finally:
+        destroy_model_parallel()
+        destroy_distributed_environment()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--suite', required=True, choices=['collectives', 'fusions', 'transport', 'reuse', 'ar-boundaries', 'ar-precision'])
+    parser.add_argument('--suite', required=True, choices=['collectives', 'fusions', 'transport', 'reuse', 'ar-boundaries', 'ar-precision', 'int8'])
     parser.add_argument('--repeats', type=int, default=100)
     parser.add_argument('--close-repeats', type=int, default=20)
     parser.add_argument('--transport', choices=['ipc', 'fabric'], default='ipc')
     parser.add_argument('--register', choices=['off', 'on', 'both'], default='both')
     parser.add_argument('--tp6', action='store_true')
     parser.add_argument('--fabric-disabled', action='store_true')
+    parser.add_argument('--int8-case', default='all',
+                        choices=['all', 'aliases', 'matrix', 'fallback', 'special', 'compile', 'graph', 'arch'])
+    parser.add_argument('--int8-arch', choices=['gfx936', 'gfx938'])
     args = parser.parse_args()
     if args.repeats < 2 or args.close_repeats < 1:
         parser.error('repeats must be >= 2 and close-repeats >= 1')
@@ -802,6 +1006,11 @@ def main():
     if args.suite == 'collectives':
         os.environ['AITER_AR_TRANSPORT'] = args.transport
         run_collectives(args)
+    elif args.suite == 'int8':
+        if args.int8_case in ('all', 'aliases'):
+            run_int8_aliases()
+        if args.int8_case != 'aliases':
+            run_int8(args)
     elif args.suite == 'fusions':
         run_fusions(args)
     elif args.suite == 'reuse':

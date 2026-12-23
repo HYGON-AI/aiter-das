@@ -153,15 +153,10 @@ def fused_allreduce_rmsnorm_quant_fake(
     group_name: str,
     prefill_support: bool = False,
     gemma_norm: bool = False,
+    per_token_int8: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Real op returns (out_fp8, residual_out, scale). ``out`` is per-token FP8,
-    # NOT bf16 -- declare the correct dtype so torch.compile's assert_size_stride
-    # / dtype checks agree with the runtime tensor.
-    fp8 = torch.float8_e4m3fn
-
-    del gemma_norm
     return (
-        torch.empty_like(inp, dtype=fp8),
+        torch.empty(inp.shape, dtype=torch.int8 if per_token_int8 else torch.float8_e4m3fn, device=inp.device),
         torch.empty_like(res_inp),
         torch.empty(inp.shape[:-1] + (1,), dtype=torch.float32, device=inp.device),
     )
@@ -176,13 +171,15 @@ def fused_allreduce_rmsnorm_quant_(
     group_name: str,
     prefill_support: bool = False,
     gemma_norm: bool = False,
+    per_token_int8: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     assert group_name in _groups, f"Group {group_name} is not found."
     group = _groups[group_name]()
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
     return group._fused_allreduce_rmsnorm_quant_out_place(
-        inp, res_inp, w, eps, prefill_support, gemma_norm=gemma_norm
+        inp, res_inp, w, eps, prefill_support, gemma_norm=gemma_norm,
+        per_token_int8=per_token_int8
     )
 
 
@@ -194,14 +191,10 @@ def fused_allreduce_rmsnorm_quant_emit_bf16_fake(
     group_name: str,
     prefill_support: bool = False,
     gemma_norm: bool = False,
+    per_token_int8: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    # Real op returns (out_fp8, residual_out, scale, bf16) -- the 4th tensor is
-    # the pre-quantization bf16/fp16 normed activation for v32 DSA indexer GEMMs.
-    fp8 = torch.float8_e4m3fn
-
-    del gemma_norm
     return (
-        torch.empty_like(inp, dtype=fp8),
+        torch.empty(inp.shape, dtype=torch.int8 if per_token_int8 else torch.float8_e4m3fn, device=inp.device),
         torch.empty_like(res_inp),
         torch.empty(inp.shape[:-1] + (1,), dtype=torch.float32, device=inp.device),
         torch.empty_like(res_inp),
@@ -217,13 +210,15 @@ def fused_allreduce_rmsnorm_quant_emit_bf16_(
     group_name: str,
     prefill_support: bool = False,
     gemma_norm: bool = False,
+    per_token_int8: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     assert group_name in _groups, f"Group {group_name} is not found."
     group = _groups[group_name]()
     if group is None:
         raise ValueError(f"Group {group_name} is destroyed.")
     return group._fused_allreduce_rmsnorm_quant_out_place(
-        inp, res_inp, w, eps, prefill_support, gemma_norm=gemma_norm, emit_bf16=True
+        inp, res_inp, w, eps, prefill_support, gemma_norm=gemma_norm,
+        per_token_int8=per_token_int8, emit_bf16=True
     )
 
 
@@ -650,13 +645,13 @@ class GroupCoordinator:
     ):
         from .communication_op import _canonical_fused_ar_rms_quant_type
         quant_type = _canonical_fused_ar_rms_quant_type(quant_type)
-        if quant_type != "per_token" and gemma_norm:
-            raise ValueError("Gemma quantization is supported only for per-token FP8")
-        if quant_type == "per_token" and transpose_scale:
+        per_token_int8 = quant_type == "per_token_int8"
+        per_token = quant_type == "per_token" or per_token_int8
+        if not per_token and gemma_norm:
+            raise ValueError("Gemma quantization is supported only for per-token FP8 or INT8")
+        if per_token and transpose_scale:
             raise ValueError("transpose_scale is supported only for per-group FP8")
-        # quant_type arrives already canonicalized to a string ("per_token"/
-        # "per_group"/"mxfp4") from the public API and the mxfp4 helper.
-        if quant_type == "per_token" and group_size == 128:
+        if per_token_int8 or (quant_type == "per_token" and group_size == 128):
             # Both paths go through torch.library-registered ops so they lower
             # into the compiled graph (Dynamo-traceable + CUDAGraph-capturable).
             # The emit_bf16 variant returns a 4th tensor (the pre-quant bf16
@@ -670,6 +665,7 @@ class GroupCoordinator:
                     group_name=self.unique_name,
                     prefill_support=prefill_support,
                     gemma_norm=gemma_norm,
+                    per_token_int8=per_token_int8,
                 )
             return fused_allreduce_rmsnorm_quant_(
                 input_,
@@ -679,6 +675,7 @@ class GroupCoordinator:
                 group_name=self.unique_name,
                 prefill_support=prefill_support,
                 gemma_norm=gemma_norm,
+                per_token_int8=per_token_int8,
             )
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
@@ -828,6 +825,7 @@ class GroupCoordinator:
         prefill_support: bool = False,
         gemma_norm: bool = False,
         emit_bf16: bool = False,
+        per_token_int8: bool = False,
     ):
         if self.device_communicator is None:
             raise ValueError("No device communicator found")
@@ -837,6 +835,7 @@ class GroupCoordinator:
             weight_,
             eps,
             prefill_support,
+            quant_type="per_token_int8" if per_token_int8 else "per_token",
             emit_bf16=emit_bf16,
             gemma_norm=gemma_norm,
         )
