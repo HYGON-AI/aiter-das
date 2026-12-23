@@ -345,9 +345,104 @@ def ck_gdn_decode(
     return output, final_state
 
 
+@compile_ops("module_gdn_ck", fc_name="ck_gdn_prefill_slot_workspace_bytes")
+def _ck_gdn_prefill_slot_workspace_bytes(
+    tokens: int,
+    num_chunks: int,
+    h_v: int = 32,
+) -> int:
+    ...
+
+
+@compile_ops("module_gdn_ck", fc_name="ck_gdn_prefill_slot")
+def _ck_gdn_prefill_slot(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor,
+    chunk_offsets: torch.Tensor,
+    state_pool: torch.Tensor,
+    state_slots: torch.Tensor,
+    has_history: torch.Tensor,
+    checkpoint_offsets: Optional[torch.Tensor] = None,
+    checkpoint_slots: Optional[torch.Tensor] = None,
+    workspace: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+) -> torch.Tensor:
+    ...
+
+
+def ck_gdn_prefill_slot_workspace_bytes(
+    tokens: int,
+    num_chunks: int,
+    h_v: int = 32,
+) -> int:
+    """Bytes required for :func:`ck_gdn_prefill_slot`'s flat workspace tensor."""
+    return int(_ck_gdn_prefill_slot_workspace_bytes(tokens, num_chunks, h_v=h_v))
+
+
+def ck_gdn_prefill_slot_alloc_workspace(
+    tokens: int,
+    num_chunks: int,
+    h_v: int = 32,
+    device: Optional[torch.device] = None,
+) -> torch.Tensor:
+    """Allocate a flat uint8 workspace tensor sized for :func:`ck_gdn_prefill_slot`."""
+    size = ck_gdn_prefill_slot_workspace_bytes(tokens, num_chunks, h_v=h_v)
+    return torch.empty(size, dtype=torch.uint8, device=device or torch.device("cuda"))
+
+
+def ck_gdn_prefill_slot(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor,
+    chunk_offsets: torch.Tensor,
+    state_pool: torch.Tensor,
+    state_slots: torch.Tensor,
+    has_history: torch.Tensor,
+    checkpoint_offsets: Optional[torch.Tensor] = None,
+    checkpoint_slots: Optional[torch.Tensor] = None,
+    workspace: Optional[torch.Tensor] = None,
+    scale: Optional[float] = None,
+) -> torch.Tensor:
+    """Slot-indexed CK GDN prefill with optional 64-token FP32 checkpoint export.
+
+    Reads/updates ``state_pool[state_slots[seq]]`` in place (slot 0 is NULL)
+    and optionally writes internal 64-token boundary FP32 checkpoints directly
+    into ``state_pool[checkpoint_slots[seq]]``.
+    """
+    return _ck_gdn_prefill_slot(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        cu_seqlens,
+        chunk_indices,
+        chunk_offsets,
+        state_pool,
+        state_slots,
+        has_history,
+        checkpoint_offsets=checkpoint_offsets,
+        checkpoint_slots=checkpoint_slots,
+        workspace=workspace,
+        scale=scale,
+    )
+
+
 __all__ = [
     "ck_gdn_prefill_workspace_bytes",
     "ck_gdn_prefill_alloc_workspace",
     "ck_gdn_prefill",
     "ck_gdn_decode",
+    "ck_gdn_prefill_slot_workspace_bytes",
+    "ck_gdn_prefill_slot_alloc_workspace",
+    "ck_gdn_prefill_slot",
 ]
