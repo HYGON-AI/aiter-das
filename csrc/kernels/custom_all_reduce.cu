@@ -99,6 +99,72 @@ void configure_small_ar(fptr_t ptr, int64_t max_size, int64_t meta_bytes, int64_
     reinterpret_cast<CustomAllreduce*>(ptr)->configure_small_ar(max_size, meta_bytes, mode);
 }
 
+int64_t dual_slot_scratch_size(int64_t world_size)
+{
+    if(world_size != 2)
+        return 0;
+    return static_cast<int64_t>(dual_slot_scratch_bytes(static_cast<int>(world_size)));
+}
+
+void configure_dual_slot(fptr_t ptr,
+                         int64_t input_ptr,
+                         int64_t input_bytes,
+                         int64_t meta_offset,
+                         int64_t meta_bytes,
+                         int64_t epoch_width)
+{
+    if(!ptr || input_ptr == 0 || input_bytes <= 0 || meta_offset < 0 || meta_bytes < 0 ||
+       epoch_width < 1 || epoch_width > kDualSlotMaxBlocks)
+        throw std::invalid_argument("invalid dual-slot configuration");
+    reinterpret_cast<CustomAllreduce*>(ptr)->configure_dual_slot(
+        reinterpret_cast<void*>(input_ptr),
+        static_cast<size_t>(input_bytes),
+        static_cast<size_t>(meta_offset),
+        static_cast<size_t>(meta_bytes),
+        static_cast<int>(epoch_width));
+}
+
+int64_t dual_slot_grid_limit(fptr_t ptr,
+                             int64_t dtype_code,
+                             bool is_int8,
+                             bool gemma_norm,
+                             int64_t block_size)
+{
+    if(!ptr || block_size <= 0 || block_size > 1024)
+        return 0;
+    auto* fa = reinterpret_cast<CustomAllreduce*>(ptr);
+    const int bs = static_cast<int>(block_size);
+    switch(dtype_code)
+    {
+    case 0:
+        return is_int8 ? fa->dual_slot_grid_limit<opus::fp16_t, int8_t>(gemma_norm, bs)
+                       : fa->dual_slot_grid_limit<opus::fp16_t, opus::fp16_t>(gemma_norm, bs);
+    case 1:
+        return is_int8 ? fa->dual_slot_grid_limit<opus::bf16_t, int8_t>(gemma_norm, bs)
+                       : fa->dual_slot_grid_limit<opus::bf16_t, opus::bf16_t>(gemma_norm, bs);
+    case 2:
+        return is_int8 ? fa->dual_slot_grid_limit<opus::fp32_t, int8_t>(gemma_norm, bs)
+                       : fa->dual_slot_grid_limit<opus::fp32_t, opus::fp32_t>(gemma_norm, bs);
+    default:
+        throw std::invalid_argument("unsupported dual-slot dtype_code");
+    }
+}
+
+int64_t dual_slot_check_failure(fptr_t ptr)
+{
+    if(!ptr)
+        return 0;
+    return static_cast<int64_t>(reinterpret_cast<CustomAllreduce*>(ptr)->dual_slot_check_failure());
+}
+
+void dual_slot_set_poll_limit(fptr_t ptr, int64_t poll_limit)
+{
+    if(!ptr || poll_limit <= 0 || poll_limit > static_cast<int64_t>(UINT32_MAX))
+        throw std::invalid_argument("invalid dual-slot poll limit");
+    reinterpret_cast<CustomAllreduce*>(ptr)->dual_slot_set_poll_limit(
+        static_cast<uint32_t>(poll_limit));
+}
+
 // ---- Internal dispatch helpers ----
 
 static void _all_reduce(fptr_t _fa, void* inp, void* out,
@@ -989,6 +1055,153 @@ void fused_allreduce_rmsnorm_quant(fptr_t _fa,
                                  out.data_ptr(), scale_out.data_ptr(), w.data_ptr(),
                                  dtype, (float)eps, m, input_n, n, n, use_1stage, gemma_norm,
                                  bf16_out, out.dtype());
+    }
+}
+
+void fused_allreduce_rmsnorm_dual_slot(fptr_t _fa,
+                                       const aiter_tensor_t& inp,
+                                       const aiter_tensor_t& res_inp,
+                                       const aiter_tensor_t& res_out,
+                                       const aiter_tensor_t& out,
+                                       const aiter_tensor_t& w,
+                                       double eps,
+                                       int64_t grid_blocks,
+                                       bool gemma_norm)
+{
+    validate_fused_norm_tensors(_fa, inp, res_inp, res_out, out, w);
+    if(!inp.is_contiguous())
+        throw std::invalid_argument("dual-slot fused norm requires contiguous input");
+    const int input_n = static_cast<int>(inp.size(-1));
+    const int n = static_cast<int>(w.numel());
+    const int out_n = static_cast<int>(out.size(-1));
+    if(input_n != n || out_n != n)
+        throw std::invalid_argument("dual-slot fused norm requires unpadded input/output width");
+    if(grid_blocks < 1 || grid_blocks > kDualSlotMaxBlocks)
+        throw std::invalid_argument("dual-slot fused norm grid_blocks out of range");
+
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto* fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    const int m = static_cast<int>(inp.numel() / input_n);
+    const int blocks = static_cast<int>(grid_blocks);
+
+    switch(inp.dtype())
+    {
+    case AITER_DTYPE_fp16:
+        fa->dispatchFusedAllReduceRMSNormDualSlot<opus::fp16_t, opus::fp16_t>(
+            stream,
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<const opus::fp16_t*>(res_inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(res_out.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(out.data_ptr()),
+            nullptr,
+            reinterpret_cast<const opus::fp16_t*>(w.data_ptr()),
+            static_cast<float>(eps),
+            m, n, blocks, gemma_norm);
+        break;
+    case AITER_DTYPE_bf16:
+        fa->dispatchFusedAllReduceRMSNormDualSlot<opus::bf16_t, opus::bf16_t>(
+            stream,
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<const opus::bf16_t*>(res_inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(res_out.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(out.data_ptr()),
+            nullptr,
+            reinterpret_cast<const opus::bf16_t*>(w.data_ptr()),
+            static_cast<float>(eps),
+            m, n, blocks, gemma_norm);
+        break;
+    case AITER_DTYPE_fp32:
+        fa->dispatchFusedAllReduceRMSNormDualSlot<opus::fp32_t, opus::fp32_t>(
+            stream,
+            reinterpret_cast<const opus::fp32_t*>(inp.data_ptr()),
+            reinterpret_cast<const opus::fp32_t*>(res_inp.data_ptr()),
+            reinterpret_cast<opus::fp32_t*>(res_out.data_ptr()),
+            reinterpret_cast<opus::fp32_t*>(out.data_ptr()),
+            nullptr,
+            reinterpret_cast<const opus::fp32_t*>(w.data_ptr()),
+            static_cast<float>(eps),
+            m, n, blocks, gemma_norm);
+        break;
+    default:
+        throw std::runtime_error("dual-slot fused norm supports float32, float16, and bfloat16");
+    }
+}
+
+void fused_allreduce_rmsnorm_quant_dual_slot(fptr_t _fa,
+                                             const aiter_tensor_t& inp,
+                                             const aiter_tensor_t& res_inp,
+                                             const aiter_tensor_t& res_out,
+                                             const aiter_tensor_t& out,
+                                             const aiter_tensor_t& scale_out,
+                                             const aiter_tensor_t& w,
+                                             double eps,
+                                             int64_t grid_blocks,
+                                             bool gemma_norm,
+                                             int64_t bf16_out_ptr)
+{
+    validate_fused_norm_tensors(_fa, inp, res_inp, res_out, out, w, 1, &scale_out);
+    if(!inp.is_contiguous())
+        throw std::invalid_argument("dual-slot fused quant requires contiguous input");
+    if(out.dtype() != AITER_DTYPE_i8)
+        throw std::invalid_argument("dual-slot fused quant currently supports int8 output");
+    const int input_n = static_cast<int>(inp.size(-1));
+    const int n = static_cast<int>(w.numel());
+    if(input_n != n)
+        throw std::invalid_argument("dual-slot fused quant requires input width == weight width");
+    if(grid_blocks < 1 || grid_blocks > kDualSlotMaxBlocks)
+        throw std::invalid_argument("dual-slot fused quant grid_blocks out of range");
+
+    HipDeviceGuard device_guard(inp.device_id);
+    hipStream_t stream = aiter::getCurrentHIPStream();
+    auto* fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
+    const int m = static_cast<int>(inp.numel() / input_n);
+    const int blocks = static_cast<int>(grid_blocks);
+    void* bf16_out = reinterpret_cast<void*>(bf16_out_ptr);
+
+    switch(inp.dtype())
+    {
+    case AITER_DTYPE_fp16:
+        fa->dispatchFusedAllReduceRMSNormDualSlot<opus::fp16_t, int8_t>(
+            stream,
+            reinterpret_cast<const opus::fp16_t*>(inp.data_ptr()),
+            reinterpret_cast<const opus::fp16_t*>(res_inp.data_ptr()),
+            reinterpret_cast<opus::fp16_t*>(res_out.data_ptr()),
+            reinterpret_cast<int8_t*>(out.data_ptr()),
+            reinterpret_cast<float*>(scale_out.data_ptr()),
+            reinterpret_cast<const opus::fp16_t*>(w.data_ptr()),
+            static_cast<float>(eps),
+            m, n, blocks, gemma_norm,
+            reinterpret_cast<opus::fp16_t*>(bf16_out));
+        break;
+    case AITER_DTYPE_bf16:
+        fa->dispatchFusedAllReduceRMSNormDualSlot<opus::bf16_t, int8_t>(
+            stream,
+            reinterpret_cast<const opus::bf16_t*>(inp.data_ptr()),
+            reinterpret_cast<const opus::bf16_t*>(res_inp.data_ptr()),
+            reinterpret_cast<opus::bf16_t*>(res_out.data_ptr()),
+            reinterpret_cast<int8_t*>(out.data_ptr()),
+            reinterpret_cast<float*>(scale_out.data_ptr()),
+            reinterpret_cast<const opus::bf16_t*>(w.data_ptr()),
+            static_cast<float>(eps),
+            m, n, blocks, gemma_norm,
+            reinterpret_cast<opus::bf16_t*>(bf16_out));
+        break;
+    case AITER_DTYPE_fp32:
+        fa->dispatchFusedAllReduceRMSNormDualSlot<opus::fp32_t, int8_t>(
+            stream,
+            reinterpret_cast<const opus::fp32_t*>(inp.data_ptr()),
+            reinterpret_cast<const opus::fp32_t*>(res_inp.data_ptr()),
+            reinterpret_cast<opus::fp32_t*>(res_out.data_ptr()),
+            reinterpret_cast<int8_t*>(out.data_ptr()),
+            reinterpret_cast<float*>(scale_out.data_ptr()),
+            reinterpret_cast<const opus::fp32_t*>(w.data_ptr()),
+            static_cast<float>(eps),
+            m, n, blocks, gemma_norm,
+            reinterpret_cast<opus::fp32_t*>(bf16_out));
+        break;
+    default:
+        throw std::runtime_error("dual-slot fused quant supports float32, float16, and bfloat16");
     }
 }
 

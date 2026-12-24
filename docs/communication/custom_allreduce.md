@@ -83,6 +83,20 @@ y = ca.custom_all_reduce(x, use_new=True, open_fp8_quant=False)
 
 组级 per-token INT8 融合沿用 64 MiB 准入上限，单 rank 输入必须严格小于 64 MiB，并通过 `should_custom_ar` 检查。未准入的合法输入走 host fallback，返回相同的输出 dtype 和 scale shape。
 
+### TP2 双槽暂存融合路径（Dual-Slot Staging）
+
+在单机 IPC、`world_size == 2` 且架构为 `gfx936` / `gfx938` 时，`fused_ar_rms` 支持按 CTA 分片 publish/consume 的双槽暂存路径，覆盖未量化（FP16 / BF16 / FP32）与 per-token INT8 两种输出以及 standard / Gemma RMSNorm：
+
+| 环境变量 | 默认值 | 含义 |
+|---|---:|---|
+| `AITER_AR_DUAL_SLOT` | `auto` | `auto` / `on` / `off`；`off` 时退回原有 1-stage / 2-stage 融合路径 |
+| `AITER_AR_DUAL_SLOT_EPOCH_WIDTH` | `128` | 每个 CTA 的 epoch 宽度上限（`1..128`），组内各 rank 必须一致 |
+| `AITER_AR_DUAL_SLOT_GRID_CONFIG` | 空（使用内置 `dual_slot_grid_config.json`） | 外置 JSON grid 配置表路径，按架构、hidden width 与行数查表，并与 `hipOccupancyMaxActiveBlocksPerMultiprocessor * CUs` 取较小值 |
+
+- **内存与共享结构体**：`Signal`、`RankData`、`RankSignals` 布局保持不变；双槽同步信号与 `fail_flag` 追加在 `meta` uncached buffer 末尾的独立 scratch 区域；数据双槽直接切分现有 `input` pool（默认 `128 MiB` 均分为 `2 × 64 MiB`），不新增外部内存池。
+- **与 `use_1stage` 及注册输入的优先级**：在 copy-in 模式下，满足双槽条件（contiguous、无 padding、`width / pack_size <= 1024`、输入字节数不超过单槽容量）的调用优先走双槽路径，高于 `use_1stage=True/False`；若外部输入已直接注册（`registered=True`），则两者互斥，走原有路径。
+- **同步不变量与超时标志**：进入 `capture()` 前由 host 校验各 rank 的 `epoch_width`、调用序号与 grid 配置一致，不满足时拒绝双槽 capture 并回退原有融合路径；`validate_dual_slot_replay()` 可核验 replay shape 与 grid 宽度不超过 capture 记录。kernel 内部保留有限等待上限，超时写入 host 可读 `fail_flag`，由 `check_dual_slot_status()` 在下次 host 同步点报错。
+
 共享接口仍有各自容量约束：AllGather完整输出最多B/2（默认64MiB，单rank输入最多64MiB/TP）；QK/RoPE的copy-in QKV及MHC调用方使用的staging也受B限制。它们不保证自动回退。需要原有大容量时可显式传`max_size=1 << 30`，或在构造前设置`AITER_AR_BUFFER_SIZE_MB=1024`。显式`prefill_support=True`的AR检查也从原默认512MiB降为64MiB。
 
 例如需要保留1GiB共享容量、普通AR仍限制64MiB：

@@ -15,10 +15,14 @@
 * limitations under the License.
 """
 
+import hashlib
+import json
 import operator
 import os
 import pickle
+import sys
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 
 import torch
@@ -51,6 +55,206 @@ _DEFAULT_AR_MAX_SIZE_MB = 64
 # Preserve the ordinary AR/RS/RMS 64 MiB range with the existing /2 guards.
 _DEFAULT_AR_BUFFER_SIZE_MB = 128
 _LEGACY_AR_MAX_SIZE = 64 * 1024 * 1024
+_DUAL_SLOT_MAX_BLOCKS = 128
+_DUAL_SLOT_DEFAULT_GRID = 64
+_DUAL_SLOT_DTYPE_CODES = {
+    torch.float16: 0,
+    torch.bfloat16: 1,
+    torch.float32: 2,
+}
+_DUAL_SLOT_GRID_CONFIG_PATH = Path(__file__).with_name("dual_slot_grid_config.json")
+
+
+def _requested_dual_slot_mode() -> str:
+    mode = os.environ.get("AITER_AR_DUAL_SLOT", "auto").strip().lower()
+    if mode not in ("auto", "on", "off"):
+        raise ValueError(
+            f"AITER_AR_DUAL_SLOT must be one of auto|on|off, got {mode!r}"
+        )
+    return mode
+
+
+def _requested_dual_slot_epoch_width() -> int:
+    value = os.environ.get("AITER_AR_DUAL_SLOT_EPOCH_WIDTH", str(_DUAL_SLOT_MAX_BLOCKS))
+    try:
+        width = int(value)
+    except ValueError:
+        raise ValueError(
+            f"AITER_AR_DUAL_SLOT_EPOCH_WIDTH must be an integer in 1..{_DUAL_SLOT_MAX_BLOCKS}"
+        ) from None
+    if not 1 <= width <= _DUAL_SLOT_MAX_BLOCKS:
+        raise ValueError(
+            f"AITER_AR_DUAL_SLOT_EPOCH_WIDTH must be an integer in 1..{_DUAL_SLOT_MAX_BLOCKS}"
+        )
+    return width
+
+
+def dual_slot_slot_bytes(max_size: int) -> int:
+    """Per-slot staging capacity carved from the shared input pool (2 slots <= max_size)."""
+    if max_size < 32:
+        return 0
+    return (max_size // 2) & ~15
+
+
+def _validate_dual_slot_grid_value(value: object, label: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= _DUAL_SLOT_MAX_BLOCKS:
+        raise ValueError(
+            f"dual-slot grid config {label} must be an int in 1..{_DUAL_SLOT_MAX_BLOCKS}, got {value!r}"
+        )
+    return value
+
+
+def load_dual_slot_grid_config(path: Optional[Union[str, Path]] = None) -> Tuple[dict, str]:
+    """Load and validate external dual-slot grid config and return (config, sha256_digest)."""
+    resolved = path if path is not None else os.environ.get("AITER_AR_DUAL_SLOT_GRID_CONFIG", "")
+    cfg_path = Path(resolved) if resolved else _DUAL_SLOT_GRID_CONFIG_PATH
+    raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("dual-slot grid config root must be a JSON object")
+    default_grid = _validate_dual_slot_grid_value(
+        raw.get("default_grid", _DUAL_SLOT_DEFAULT_GRID), "default_grid"
+    )
+    archs_raw = raw.get("architectures", {})
+    if not isinstance(archs_raw, dict):
+        raise ValueError("dual-slot grid config architectures must be a JSON object")
+    normalized_archs: Dict[str, dict] = {}
+    for arch_name, arch_cfg in archs_raw.items():
+        if not isinstance(arch_cfg, dict):
+            raise ValueError(f"dual-slot grid config for {arch_name!r} must be an object")
+        arch_default = _validate_dual_slot_grid_value(
+            arch_cfg.get("default_grid", default_grid), f"architectures.{arch_name}.default_grid"
+        )
+        widths_raw = arch_cfg.get("widths", {})
+        if not isinstance(widths_raw, dict):
+            raise ValueError(f"dual-slot grid config widths for {arch_name!r} must be an object")
+        normalized_widths: Dict[str, dict] = {}
+        for width_key, width_cfg in widths_raw.items():
+            try:
+                width_int = int(width_key)
+            except ValueError:
+                raise ValueError(f"dual-slot grid config width key must be an integer, got {width_key!r}") from None
+            if width_int <= 0 or not isinstance(width_cfg, dict):
+                raise ValueError(f"invalid dual-slot width config for {width_key!r}")
+            w_default = _validate_dual_slot_grid_value(
+                width_cfg.get("default_grid", arch_default),
+                f"architectures.{arch_name}.widths.{width_key}.default_grid",
+            )
+            windows_raw = width_cfg.get("windows", [])
+            if not isinstance(windows_raw, list):
+                raise ValueError(f"dual-slot windows for {arch_name}:{width_key} must be a list")
+            windows = []
+            for entry in windows_raw:
+                if not isinstance(entry, list) or len(entry) != 3:
+                    raise ValueError(f"dual-slot window entry must be [lo, hi, grid], got {entry!r}")
+                lo, hi, g = entry
+                if (
+                    isinstance(lo, bool) or isinstance(hi, bool)
+                    or not isinstance(lo, int) or not isinstance(hi, int)
+                    or lo < 1 or hi < lo
+                ):
+                    raise ValueError(f"invalid dual-slot window bounds {entry!r}")
+                g = _validate_dual_slot_grid_value(g, f"window {entry!r}")
+                windows.append([lo, hi, g])
+            normalized_widths[str(width_int)] = {
+                "default_grid": w_default,
+                "windows": windows,
+            }
+        normalized_archs[str(arch_name)] = {
+            "default_grid": arch_default,
+            "widths": normalized_widths,
+        }
+    normalized = {"default_grid": default_grid, "architectures": normalized_archs}
+    canonical = json.dumps(normalized, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()
+    return normalized, digest
+
+
+def select_dual_slot_grid(
+    config: dict,
+    arch: str,
+    hidden_size: int,
+    rows: int,
+    epoch_width: int,
+    occupancy_cap: int,
+) -> int:
+    """Derive deterministic CTA grid width bounded by occupancy and epoch_width."""
+    if rows < 1 or epoch_width < 1 or occupancy_cap < 1:
+        raise ValueError(
+            f"dual-slot grid selection requires positive rows/epoch_width/occupancy_cap, "
+            f"got rows={rows}, epoch_width={epoch_width}, occupancy_cap={occupancy_cap}"
+        )
+    preferred = config.get("default_grid", _DUAL_SLOT_DEFAULT_GRID)
+    arch_cfg = config.get("architectures", {}).get(arch)
+    if arch_cfg is not None:
+        preferred = arch_cfg.get("default_grid", preferred)
+        width_cfg = arch_cfg.get("widths", {}).get(str(hidden_size))
+        if width_cfg is not None:
+            preferred = width_cfg.get("default_grid", preferred)
+            for lo, hi, grid in width_cfg.get("windows", ()):
+                if lo <= rows <= hi:
+                    preferred = grid
+                    break
+    return min(preferred, epoch_width, occupancy_cap, rows)
+
+
+def _tensor_byte_range(t: torch.Tensor) -> Tuple[int, int]:
+    """Return inclusive-exclusive [start, end) device byte span touched by tensor *t*."""
+    if t.numel() == 0:
+        ptr = int(t.data_ptr())
+        return ptr, ptr
+    start = int(t.data_ptr())
+    elem = t.element_size()
+    if t.is_contiguous():
+        return start, start + t.numel() * elem
+    max_offset = 0
+    for dim, stride in zip(t.shape, t.stride()):
+        if dim > 1 and stride > 0:
+            max_offset += (dim - 1) * stride
+    return start, start + (max_offset + 1) * elem
+
+
+def _ranges_overlap(a: torch.Tensor, b: torch.Tensor) -> bool:
+    if a.device != b.device:
+        return False
+    a0, a1 = _tensor_byte_range(a)
+    b0, b1 = _tensor_byte_range(b)
+    return a0 < b1 and b0 < a1
+
+
+def _validate_fused_aliasing(
+    inp: torch.Tensor,
+    res_inp: torch.Tensor,
+    res_out: torch.Tensor,
+    out: torch.Tensor,
+    w: torch.Tensor,
+    *,
+    scale_out: Optional[torch.Tensor] = None,
+    bf16_out: Optional[torch.Tensor] = None,
+) -> None:
+    """Reject unsafe input/output aliasing while allowing exact in-place residual updates."""
+    outputs = [("out", out), ("res_out", res_out)]
+    if scale_out is not None:
+        outputs.append(("scale_out", scale_out))
+    if bf16_out is not None:
+        outputs.append(("bf16_out", bf16_out))
+    for i in range(len(outputs)):
+        n1, t1 = outputs[i]
+        for j in range(i + 1, len(outputs)):
+            n2, t2 = outputs[j]
+            if _ranges_overlap(t1, t2):
+                raise ValueError(f"fused norm outputs {n1} and {n2} must not overlap")
+    for name, out_t in outputs:
+        if _ranges_overlap(out_t, inp):
+            raise ValueError(f"fused norm output {name} must not overlap input")
+        if _ranges_overlap(out_t, w):
+            raise ValueError(f"fused norm output {name} must not overlap weight")
+        if name != "res_out" and _ranges_overlap(out_t, res_inp):
+            raise ValueError(f"fused norm output {name} must not overlap residual input")
+    if _ranges_overlap(res_out, res_inp):
+        if _tensor_byte_range(res_out) != _tensor_byte_range(res_inp):
+            raise ValueError(
+                "fused norm residual output may alias residual input only with identical bounds"
+            )
 
 
 def _requested_ar_max_size() -> int:
@@ -473,6 +677,21 @@ class CustomAllreduce:
         self._IS_CAPTURING = False
         self.disabled = True
         self._ptr = 0
+        self.dual_slot_mode = "off"
+        self.dual_slot_enabled = False
+        self.dual_slot_slot_bytes = 0
+        self.dual_slot_epoch_width = 0
+        self.dual_slot_arch = ""
+        self.dual_slot_cu_count = 0
+        self._dual_slot_grid_config: Optional[dict] = None
+        self._dual_slot_grid_digest = ""
+        self._dual_slot_call_seq = 0
+        self._dual_slot_capture_allowed = True
+        self._dual_slot_last_refusal_reason = ""
+        self._dual_slot_captured_specs: List[Tuple] = []
+        self._dual_slot_grid_limit_cache: Dict[Tuple[torch.dtype, bool, bool, int], int] = {}
+        self._dual_slot_failed = False
+        self.last_fused_path: Optional[str] = None
         self.requested_transport = _requested_ar_transport()
         self._all_reduce_max_size = _requested_ar_max_size()
         max_size = _requested_ar_buffer_size(max_size)
@@ -609,12 +828,41 @@ class CustomAllreduce:
         # Opt-in until per-architecture thresholds have passed correctness and
         # performance gates. Agree before allocating/exporting any extra memory.
         requested_small_ar = os.environ.get("AITER_AR_SMALL_MESSAGE", "off").strip().lower()
-        arch = torch.cuda.get_device_properties(self.device).gcnArchName.split(":")[0] if torch.version.hip else ""
+        requested_dual_slot = _requested_dual_slot_mode()
+        requested_dual_slot_epoch_width = _requested_dual_slot_epoch_width()
+        dual_slot_grid_cfg, dual_slot_grid_digest = load_dual_slot_grid_config()
+        props = torch.cuda.get_device_properties(self.device) if torch.version.hip else None
+        arch = props.gcnArchName.split(":")[0] if props is not None else ""
+        cu_count = int(props.multi_processor_count) if props is not None else 0
         small_capable = self.transport == "ipc" and world_size in (2, 4, 8) and arch in ("gfx936", "gfx938")
+        try:
+            dual_slot_scratch_bytes = (
+                int(ops.dual_slot_scratch_size(world_size)) if world_size == 2 else 0
+            )
+        except (AttributeError, TypeError, RuntimeError):
+            dual_slot_scratch_bytes = 0
+        dual_slot_capable = (
+            self.transport == "ipc"
+            and world_size == 2
+            and arch in ("gfx936", "gfx938")
+            and max_size >= 32
+            and dual_slot_scratch_bytes > 0
+        )
         small_configs = [None] * world_size
         dist.all_gather_object(
             small_configs,
-            (requested_small_ar, max_size, self._all_reduce_max_size, small_capable),
+            (
+                requested_small_ar,
+                max_size,
+                self._all_reduce_max_size,
+                small_capable,
+                requested_dual_slot,
+                requested_dual_slot_epoch_width,
+                dual_slot_grid_digest,
+                dual_slot_capable,
+                arch,
+                cu_count,
+            ),
             group=self.group,
         )
         if any(c[:3] != small_configs[0][:3] for c in small_configs):
@@ -622,6 +870,13 @@ class CustomAllreduce:
                 "AITER_AR_SMALL_MESSAGE, resolved max_size (AITER_AR_BUFFER_SIZE_MB), "
                 "and AITER_AR_MAX_SIZE_MB must agree across ranks"
             )
+        if any(c[4] != small_configs[0][4] for c in small_configs):
+            raise ValueError("AITER_AR_DUAL_SLOT must agree across ranks")
+        if requested_dual_slot != "off":
+            if any(c[5] != small_configs[0][5] for c in small_configs):
+                raise ValueError("AITER_AR_DUAL_SLOT_EPOCH_WIDTH must agree across ranks")
+            if any(c[6] != small_configs[0][6] for c in small_configs):
+                raise ValueError("Dual-slot grid configuration must agree across ranks")
         small_modes = {"off": 0, "ll": 1, "ll128": 2, "auto": 3}
         if requested_small_ar not in small_modes:
             raise ValueError("AITER_AR_SMALL_MESSAGE must be off, ll, ll128, or auto")
@@ -644,6 +899,28 @@ class CustomAllreduce:
                 meta_bytes = ((meta_bytes + 127)//128)*128 + small_bytes
             else:
                 logger.warning("Small-message CAR scratch needs %d bytes; max_size=%d uses the traditional path", small_bytes, max_size)
+
+        dual_slot_homogeneous = all(c[8:10] == small_configs[0][8:10] for c in small_configs)
+        dual_slot_meta_offset = 0
+        dual_slot_active_request = False
+        if requested_dual_slot != "off":
+            if not dual_slot_homogeneous:
+                if requested_dual_slot == "on":
+                    raise ValueError(
+                        "Dual-slot staging requires identical GPU architecture and CU count across ranks"
+                    )
+                logger.warning(
+                    "Dual-slot staging disabled due to heterogeneous GPU architecture/CU count across ranks"
+                )
+            elif all(c[7] for c in small_configs):
+                dual_slot_meta_offset = ((meta_bytes + 127) // 128) * 128
+                meta_bytes = dual_slot_meta_offset + dual_slot_scratch_bytes
+                dual_slot_active_request = True
+            elif requested_dual_slot == "on":
+                logger.warning(
+                    "AITER_AR_DUAL_SLOT=on requested, but group is not eligible "
+                    "(requires two-rank IPC on gfx936/gfx938 with max_size >= 32); using standard fused path"
+                )
 
         # Use a gloo-based barrier to synchronise init status across all ranks.
         # If any rank fails (e.g. allocate_meta_buffer throws on platforms that
@@ -737,6 +1014,31 @@ class CustomAllreduce:
             return
         debug_stage("peer_input_attach_done")
 
+        if dual_slot_active_request:
+            init_error = None
+            try:
+                ops.configure_dual_slot(
+                    self._ptr,
+                    self._pool["input"].data_ptr,
+                    max_size,
+                    dual_slot_meta_offset,
+                    meta_bytes,
+                    requested_dual_slot_epoch_width,
+                )
+            except Exception as e:
+                init_error = e
+            if not self._sync_init_stage("dual-slot staging configuration", init_error):
+                return
+            self.dual_slot_enabled = True
+            self.dual_slot_mode = requested_dual_slot
+            self.dual_slot_slot_bytes = dual_slot_slot_bytes(max_size)
+            self.dual_slot_epoch_width = requested_dual_slot_epoch_width
+            self.dual_slot_arch = arch
+            self.dual_slot_cu_count = cu_count
+            self._dual_slot_grid_config = dual_slot_grid_cfg
+            self._dual_slot_grid_digest = dual_slot_grid_digest
+            debug_stage("dual_slot_config_done")
+
         logger.info(
             "Custom allreduce initialized with transport=%s requested=%s rank=%d/%d",
             self.transport,
@@ -772,6 +1074,114 @@ class CustomAllreduce:
         logger.warning("%s. Falling back to the next communicator.", message)
         return False
 
+    def check_dual_slot_status(self) -> None:
+        """Check the host-readable dual-slot timeout flag at a host sync point."""
+        if not self.dual_slot_enabled or not getattr(self, "_ptr", 0):
+            return
+        if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+            return
+        flag = int(ops.dual_slot_check_failure(self._ptr))
+        if flag != 0:
+            self._dual_slot_failed = True
+            raise RuntimeError(
+                f"Dual-slot fused allreduce timed out waiting for peer rank (fail_flag={flag})"
+            )
+
+    def _check_dual_slot_capture_invariants(self) -> bool:
+        """Validate collective dual-slot invariants before entering graph capture."""
+        self.check_dual_slot_status()
+        local_state = (
+            bool(self.dual_slot_enabled),
+            int(self.dual_slot_epoch_width),
+            str(self._dual_slot_grid_digest),
+            int(self._dual_slot_call_seq),
+            str(self.dual_slot_arch),
+            int(self.dual_slot_cu_count),
+        )
+        states = [None for _ in range(self.world_size)]
+        dist.all_gather_object(states, local_state, group=self.group)
+        first = states[0]
+        if any(not s[0] for s in states):
+            self._dual_slot_last_refusal_reason = "dual_slot_disabled_on_peer"
+        elif any(s[1] != first[1] for s in states):
+            self._dual_slot_last_refusal_reason = "epoch_width_mismatch"
+        elif any(s[3] != first[3] for s in states):
+            self._dual_slot_last_refusal_reason = "call_sequence_mismatch"
+        elif any(s[2] != first[2] or s[4:6] != first[4:6] for s in states):
+            self._dual_slot_last_refusal_reason = "grid_bound_mismatch"
+        else:
+            self._dual_slot_last_refusal_reason = ""
+            self._dual_slot_captured_specs = []
+            return True
+        logger.warning(
+            "Refusing dual-slot graph capture (%s); falling back to standard fused path.",
+            self._dual_slot_last_refusal_reason,
+        )
+        return False
+
+    def _get_dual_slot_grid_limit(
+        self, dtype: torch.dtype, is_int8: bool, gemma_norm: bool, block_size: int
+    ) -> int:
+        key = (dtype, is_int8, gemma_norm, block_size)
+        cached = self._dual_slot_grid_limit_cache.get(key)
+        if cached is not None:
+            return cached
+        dtype_code = _DUAL_SLOT_DTYPE_CODES[dtype]
+        limit = int(
+            ops.dual_slot_grid_limit(self._ptr, dtype_code, is_int8, gemma_norm, block_size)
+        )
+        self._dual_slot_grid_limit_cache[key] = limit
+        return limit
+
+    def validate_dual_slot_replay(
+        self,
+        inp: torch.Tensor,
+        *,
+        gemma_norm: bool = False,
+        quant_dtype: Optional[torch.dtype] = None,
+        call_index: int = 0,
+    ) -> None:
+        """Verify replay input shape and grid width match the captured dual-slot call."""
+        if not 0 <= call_index < len(self._dual_slot_captured_specs):
+            raise ValueError(
+                f"no captured dual-slot call recorded at index {call_index}"
+            )
+        cap_shape, cap_dtype, cap_qdtype, cap_gemma, cap_grid = self._dual_slot_captured_specs[
+            call_index
+        ]
+        if (
+            tuple(inp.shape) != cap_shape
+            or inp.dtype != cap_dtype
+            or quant_dtype != cap_qdtype
+            or bool(gemma_norm) != cap_gemma
+        ):
+            self._dual_slot_last_refusal_reason = "replay_shape_mismatch"
+            raise ValueError(
+                f"dual-slot replay spec mismatch: expected shape={cap_shape}, dtype={cap_dtype}, "
+                f"quant_dtype={cap_qdtype}, gemma_norm={cap_gemma}; got shape={tuple(inp.shape)}, "
+                f"dtype={inp.dtype}, quant_dtype={quant_dtype}, gemma_norm={gemma_norm}"
+            )
+        hidden_size = cap_shape[-1]
+        rows = inp.numel() // hidden_size
+        n_packs = hidden_size // (16 // inp.element_size())
+        block_size = ((n_packs + 63) // 64) * 64
+        occ_cap = self._get_dual_slot_grid_limit(
+            inp.dtype, quant_dtype == torch.int8, bool(gemma_norm), block_size
+        )
+        derived_grid = select_dual_slot_grid(
+            self._dual_slot_grid_config,
+            self.dual_slot_arch,
+            hidden_size,
+            rows,
+            self.dual_slot_epoch_width,
+            occ_cap,
+        )
+        if derived_grid > cap_grid or derived_grid > self.dual_slot_epoch_width:
+            self._dual_slot_last_refusal_reason = "grid_width_exceeded"
+            raise ValueError(
+                f"dual-slot replay grid width {derived_grid} exceeds captured width {cap_grid}"
+            )
+
     @contextmanager
     def capture(self):
         """
@@ -779,13 +1189,19 @@ class CustomAllreduce:
         flush_graph_buffers call at the end of the context.
         It records all the buffer addresses used in the CUDA graph.
         """
+        prev_allowed = self._dual_slot_capture_allowed
+        if not self.disabled and self.dual_slot_enabled:
+            self._dual_slot_capture_allowed = self._check_dual_slot_capture_invariants()
         try:
             self._IS_CAPTURING = True
             yield
         finally:
             self._IS_CAPTURING = False
+            self._dual_slot_capture_allowed = prev_allowed
             if not self.disabled:
                 self._pool.flush_graph_buffers(self._ptr)
+                if self.dual_slot_enabled:
+                    self.check_dual_slot_status()
 
     def register_input_buffer(self, inp: torch.Tensor):
         """Register an external tensor as an IPC input buffer."""
@@ -1112,6 +1528,56 @@ class CustomAllreduce:
         if tuple(out.shape) != tuple(shape) or out.dtype != dtype or out.device != device or not out.is_contiguous():
             raise ValueError(f"{name} shape, dtype, device or layout mismatch")
 
+    def _select_dual_slot_grid_for_call(
+        self,
+        inp: torch.Tensor,
+        valid_dim: int,
+        out_dim: int,
+        *,
+        registered: bool,
+        post_per_token_quant: bool,
+        quant_dtype: torch.dtype,
+        gemma_norm: bool,
+    ) -> Optional[int]:
+        """Return CTA grid width when dual-slot staging can serve this call, else None."""
+        if not self.dual_slot_enabled or registered:
+            return None
+        if not inp.is_contiguous() or inp.shape[-1] != valid_dim or out_dim != valid_dim:
+            return None
+        if inp.dtype not in _DUAL_SLOT_DTYPE_CODES:
+            return None
+        if post_per_token_quant and quant_dtype != torch.int8:
+            return None
+        total_bytes = inp.numel() * inp.element_size()
+        if total_bytes > self.dual_slot_slot_bytes:
+            return None
+        pack_size = 16 // inp.element_size()
+        n_packs = valid_dim // pack_size
+        if n_packs < 1 or n_packs > 1024:
+            return None
+        capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+        if capturing and not self._dual_slot_capture_allowed:
+            return None
+        block_size = ((n_packs + 63) // 64) * 64
+        occ_cap = self._get_dual_slot_grid_limit(
+            inp.dtype, post_per_token_quant, bool(gemma_norm), block_size
+        )
+        if occ_cap < 1:
+            return None
+        rows = inp.numel() // valid_dim
+        grid = select_dual_slot_grid(
+            self._dual_slot_grid_config,
+            self.dual_slot_arch,
+            valid_dim,
+            rows,
+            self.dual_slot_epoch_width,
+            occ_cap,
+        )
+        if grid < 1 or grid > self.dual_slot_epoch_width or grid > occ_cap:
+            self._dual_slot_last_refusal_reason = "grid_width_exceeded"
+            return None
+        return grid
+
     def fused_ar_rms(
         self,
         inp: torch.Tensor,
@@ -1153,6 +1619,36 @@ class CustomAllreduce:
                     inp.shape[:-1] + (out_dim,), dtype=inp.dtype, device=inp.device
                 )
             self._validate_fused_output(out, inp.shape[:-1] + (out_hidden_dim or inp.shape[-1],), inp.dtype, inp.device, "norm output")
+            _validate_fused_aliasing(inp, res_inp, res_out, out, w)
+            dual_grid = self._select_dual_slot_grid_for_call(
+                inp,
+                valid_dim,
+                out.shape[-1],
+                registered=registered,
+                post_per_token_quant=False,
+                quant_dtype=quant_dtype,
+                gemma_norm=gemma_norm,
+            )
+            if dual_grid is not None:
+                ops.fused_allreduce_rmsnorm_dual_slot(
+                    self._ptr,
+                    inp,
+                    res_inp,
+                    res_out,
+                    out,
+                    w,
+                    eps,
+                    dual_grid,
+                    gemma_norm,
+                )
+                if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                    self._dual_slot_captured_specs.append(
+                        (tuple(inp.shape), inp.dtype, None, bool(gemma_norm), dual_grid)
+                    )
+                else:
+                    self._dual_slot_call_seq += 1
+                self.last_fused_path = "dual_slot"
+                return out, res_out
             if inp.shape[-1] == valid_dim and out.shape[-1] == inp.shape[-1]:
                 ops.fused_allreduce_rmsnorm(
                     self._ptr,
@@ -1181,6 +1677,7 @@ class CustomAllreduce:
                     use_1stage,
                     gemma_norm,
                 )
+            self.last_fused_path = "standard"
             return out, res_out
         else:
             if out is None:
@@ -1201,6 +1698,42 @@ class CustomAllreduce:
                 memory_format = torch.contiguous_format if quant_dtype == torch.int8 else torch.preserve_format
                 bf16_out = torch.empty_like(inp, memory_format=memory_format)
                 bf16_ptr = int(bf16_out.data_ptr())
+            _validate_fused_aliasing(
+                inp, res_inp, res_out, out, w, scale_out=scale_out, bf16_out=bf16_out
+            )
+            dual_grid = self._select_dual_slot_grid_for_call(
+                inp,
+                valid_dim,
+                out.shape[-1],
+                registered=registered,
+                post_per_token_quant=True,
+                quant_dtype=quant_dtype,
+                gemma_norm=gemma_norm,
+            )
+            if dual_grid is not None:
+                ops.fused_allreduce_rmsnorm_quant_dual_slot(
+                    self._ptr,
+                    inp,
+                    res_inp,
+                    res_out,
+                    out,
+                    scale_out,
+                    w,
+                    eps,
+                    dual_grid,
+                    gemma_norm,
+                    bf16_ptr,
+                )
+                if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                    self._dual_slot_captured_specs.append(
+                        (tuple(inp.shape), inp.dtype, quant_dtype, bool(gemma_norm), dual_grid)
+                    )
+                else:
+                    self._dual_slot_call_seq += 1
+                self.last_fused_path = "dual_slot"
+                if emit_bf16:
+                    return out, res_out, scale_out, bf16_out
+                return out, res_out, scale_out
             ops.fused_allreduce_rmsnorm_quant(
                 self._ptr,
                 inp,
@@ -1216,6 +1749,7 @@ class CustomAllreduce:
                 gemma_norm,
                 bf16_ptr,
             )
+            self.last_fused_path = "standard"
             if emit_bf16:
                 return out, res_out, scale_out, bf16_out
             return out, res_out, scale_out
@@ -1740,7 +2274,7 @@ class CustomAllreduce:
             emit_bf16=emit_bf16,
         )
 
-    def close(self):
+    def close(self, *, _from_del: bool = False):
         """Close after all ranks have finished using this communicator's graphs.
 
         This method is deliberately not collective: callers must drain and
@@ -1749,6 +2283,21 @@ class CustomAllreduce:
         """
         if getattr(self, "_ptr", 0):
             torch.cuda.synchronize(self.device)
+            if (
+                not _from_del
+                and not sys.is_finalizing()
+                and getattr(self, "dual_slot_enabled", False)
+            ):
+                try:
+                    flag = int(ops.dual_slot_check_failure(self._ptr))
+                    if flag != 0:
+                        self._dual_slot_failed = True
+                        logger.error(
+                            "Dual-slot fused allreduce recorded timeout failure (fail_flag=%d) before close.",
+                            flag,
+                        )
+                except (AttributeError, TypeError, RuntimeError):
+                    pass
             ops.dispose(self._ptr)
             self._ptr = 0
         pool = getattr(self, "_pool", None)
@@ -1758,6 +2307,6 @@ class CustomAllreduce:
 
     def __del__(self):
         try:
-            self.close()
+            self.close(_from_del=True)
         except (AttributeError, TypeError, RuntimeError):
             pass

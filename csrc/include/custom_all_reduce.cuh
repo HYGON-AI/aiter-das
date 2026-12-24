@@ -139,6 +139,13 @@ struct __align__(16) RankSignals
         Signal* signals[kMaxRanks];
 };
 
+// Shared metadata/pointer ABI shared across CAR, fused MHC, and ASM paths.
+static_assert(sizeof(Signal) == 25984, "Signal ABI size must remain fixed");
+static_assert(sizeof(RankData) == kMaxRanks * sizeof(void*),
+              "RankData ABI size must remain fixed");
+static_assert(sizeof(RankSignals) == kMaxRanks * sizeof(Signal*),
+              "RankSignals ABI size must remain fixed");
+
 enum class ARTransport : int32_t
 {
     IPC    = 0,
@@ -3802,6 +3809,7 @@ __global__ void __launch_bounds__(1024, 1) allreduce_mhc_post_large_m_kernel(
 }
 
 #include "custom_all_reduce_ll.cuh"
+#include "custom_all_reduce_dual_slot.cuh"
 
 using IPC_KEY = std::array<uint8_t, sizeof(hipIpcMemHandle_t)>;
 static_assert(sizeof(IPC_KEY) == sizeof(hipIpcMemHandle_t));
@@ -3821,6 +3829,7 @@ class CustomAllreduce
     // below are device pointers
     RankSignals sg_;
     std::unordered_map<void*, RankData*> input_buffer;
+    std::unordered_map<void*, RankData> host_input_buffers_;
     std::unordered_map<void*, RankData*> output_buffers_;
     Signal* self_sg_;
 
@@ -3851,6 +3860,183 @@ class CustomAllreduce
     size_t ll_scratch_offset_ = 0;
     uint64_t* ll_epochs_ = nullptr;
     int ll_mode_ = 0;
+
+    // Optional TP2 dual-slot fused AR+RMSNorm state. Signals live in dedicated
+    // scratch appended to the meta pool; staging reuses the input pool split
+    // into two equal slots.
+    DualSlotPeers dual_slot_peers_{};
+    size_t dual_slot_slot_bytes_ = 0;
+    int dual_slot_epoch_width_ = 0;
+    int dual_slot_cus_ = 0;
+    bool dual_slot_enabled_ = false;
+    uint32_t dual_slot_poll_limit_ = kDualSlotDefaultPollLimit;
+
+    void configure_dual_slot(void* input_ptr,
+                             size_t input_bytes,
+                             size_t meta_offset,
+                             size_t meta_bytes,
+                             int epoch_width)
+    {
+        if(dual_slot_enabled_)
+            throw std::invalid_argument("dual-slot staging already configured");
+        if(world_size_ != 2 || transport_ != ARTransport::IPC)
+            throw std::invalid_argument("dual-slot staging requires two-rank IPC communicator");
+        if(epoch_width < 1 || epoch_width > kDualSlotMaxBlocks)
+            throw std::invalid_argument("dual-slot epoch_width must be in [1, 128]");
+        if(input_ptr == nullptr || input_bytes < 32)
+            throw std::invalid_argument("dual-slot staging requires a valid input pool >= 32 bytes");
+        auto it = host_input_buffers_.find(input_ptr);
+        if(it == host_input_buffers_.end())
+            throw std::invalid_argument("dual-slot input pool must be registered before configuration");
+        const RankData& host_rd = it->second;
+        for(int r = 0; r < 2; ++r)
+        {
+            if(host_rd.ptrs[r] == nullptr ||
+               (reinterpret_cast<uintptr_t>(host_rd.ptrs[r]) % 16) != 0)
+                throw std::invalid_argument("dual-slot staging pointers must be 16-byte aligned");
+        }
+        const size_t slot_bytes = (input_bytes / 2) & ~size_t(15);
+        if(slot_bytes < 16)
+            throw std::invalid_argument("dual-slot per-slot capacity must be at least 16 bytes");
+        if((meta_offset % 128) != 0 || meta_offset < sizeof(Signal) + 2 * input_bytes)
+            throw std::invalid_argument("dual-slot scratch offset overlaps existing meta region");
+        const size_t needed = dual_slot_scratch_bytes(world_size_);
+        if(meta_bytes < meta_offset || meta_bytes - meta_offset < needed)
+            throw std::invalid_argument("dual-slot scratch exceeds meta allocation");
+
+        int device = 0;
+        int cus = 0;
+        HIP_CALL(hipGetDevice(&device));
+        HIP_CALL(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device));
+        if(cus <= 0)
+            throw std::runtime_error("failed to query device CU count for dual-slot staging");
+
+        for(int r = 0; r < 2; ++r)
+        {
+            dual_slot_peers_.signal[r] = reinterpret_cast<DualSlotSignal*>(
+                reinterpret_cast<char*>(sg_.signals[r]) + meta_offset);
+            dual_slot_peers_.stage[r] =
+                reinterpret_cast<uint4*>(const_cast<void*>(host_rd.ptrs[r]));
+        }
+        dual_slot_peers_.slot_packs = slot_bytes / 16;
+        dual_slot_peers_.epoch_width = epoch_width;
+
+        HIP_CALL(hipMemset(dual_slot_peers_.signal[rank_], 0, sizeof(DualSlotSignal)));
+        HIP_CALL(hipDeviceSynchronize());
+
+        dual_slot_slot_bytes_ = slot_bytes;
+        dual_slot_epoch_width_ = epoch_width;
+        dual_slot_cus_ = cus;
+        dual_slot_poll_limit_ = kDualSlotDefaultPollLimit;
+        dual_slot_enabled_ = true;
+    }
+
+    template <typename T, typename OutT>
+    int dual_slot_grid_limit(bool gemma_norm, int block_size) const
+    {
+        if(!dual_slot_enabled_ || block_size <= 0 || block_size > 1024 || (block_size % 32) != 0)
+            return 0;
+        const void* kernel_ptr = gemma_norm
+            ? reinterpret_cast<const void*>(fused_ar_rms_dual_slot_kernel<T, OutT, true>)
+            : reinterpret_cast<const void*>(fused_ar_rms_dual_slot_kernel<T, OutT, false>);
+        int resident_blocks = 0;
+        if(hipOccupancyMaxActiveBlocksPerMultiprocessor(
+               &resident_blocks, kernel_ptr, block_size, 0) != hipSuccess)
+            return 0;
+        return resident_blocks * dual_slot_cus_;
+    }
+
+    uint32_t dual_slot_check_failure() const
+    {
+        if(!dual_slot_enabled_)
+            return 0u;
+        uint32_t flag = 0u;
+        HIP_CALL(hipMemcpy(&flag,
+                           &dual_slot_peers_.signal[rank_]->fail_flag,
+                           sizeof(uint32_t),
+                           hipMemcpyDeviceToHost));
+        return flag;
+    }
+
+    void dual_slot_set_poll_limit(uint32_t poll_limit)
+    {
+        if(poll_limit == 0u)
+            throw std::invalid_argument("dual-slot poll limit must be positive");
+        dual_slot_poll_limit_ = poll_limit;
+    }
+
+    template <typename T, typename OutT>
+    void dispatchFusedAllReduceRMSNormDualSlot(hipStream_t stream,
+                                               const T* input,
+                                               const T* residual_inp,
+                                               T* residual_out,
+                                               OutT* output,
+                                               float* scale_out,
+                                               const T* weight,
+                                               float eps,
+                                               int m,
+                                               int n,
+                                               int requested_blocks,
+                                               bool gemma_norm,
+                                               T* bf16_output = nullptr)
+    {
+        if(!dual_slot_enabled_)
+            throw std::runtime_error("dual-slot fused allreduce is not configured");
+        constexpr int pack_size = 16 / sizeof(T);
+        if(m <= 0 || n <= 0 || (n % pack_size) != 0)
+            throw std::invalid_argument("dual-slot fused norm requires positive packed dimensions");
+        const int n_packs = n / pack_size;
+        if(n_packs > 1024)
+            throw std::invalid_argument("dual-slot fused norm requires width / pack_size <= 1024");
+        const size_t total_bytes =
+            static_cast<size_t>(m) * static_cast<size_t>(n) * sizeof(T);
+        if(total_bytes > dual_slot_slot_bytes_)
+            throw std::runtime_error("dual-slot fused norm input exceeds per-slot staging capacity");
+        const int block_size = ((n_packs + 63) / 64) * 64;
+        const int occ_cap = dual_slot_grid_limit<T, OutT>(gemma_norm, block_size);
+        const int max_grid = std::min(std::min(dual_slot_epoch_width_, occ_cap), m);
+        if(max_grid < 1)
+            throw std::runtime_error("dual-slot fused norm has zero resident block capacity");
+        if(requested_blocks < 1 || requested_blocks > max_grid)
+            throw std::invalid_argument("dual-slot fused norm grid width exceeds valid bound");
+
+        const dim3 grid(requested_blocks);
+        const dim3 block(block_size);
+        if(gemma_norm)
+        {
+            fused_ar_rms_dual_slot_kernel<T, OutT, true><<<grid, block, 0, stream>>>(
+                dual_slot_peers_,
+                rank_,
+                input,
+                residual_inp,
+                residual_out,
+                output,
+                weight,
+                scale_out,
+                m,
+                n,
+                eps,
+                bf16_output,
+                dual_slot_poll_limit_);
+        }
+        else
+        {
+            fused_ar_rms_dual_slot_kernel<T, OutT, false><<<grid, block, 0, stream>>>(
+                dual_slot_peers_,
+                rank_,
+                input,
+                residual_inp,
+                residual_out,
+                output,
+                weight,
+                scale_out,
+                m,
+                n,
+                eps,
+                bf16_output,
+                dual_slot_poll_limit_);
+        }
+    }
 #ifndef USE_ROCM
     static constexpr int default_ar_block_limit = 20;
 #else
@@ -4095,6 +4281,7 @@ class CustomAllreduce
         auto d_data = d_rank_data_base_++;
         HIP_CALL(hipMemcpy(d_data, &data, sizeof(RankData), hipMemcpyHostToDevice));
         input_buffer[self] = d_data;
+        host_input_buffers_[self] = data;
     }
 
     void register_output_buffer(const void* const* handles,
