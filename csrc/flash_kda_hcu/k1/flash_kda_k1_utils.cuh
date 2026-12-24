@@ -98,7 +98,7 @@ namespace kda_peer
     __device__ __forceinline__ unsigned int issue_beta_raw(const void *address)
     {
         unsigned int raw;
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
         if constexpr (BetaBf16)
             asm volatile("global_load_ushort %0, %1, off"
                          : "=v"(raw) : "v"(address) : "memory");
@@ -151,7 +151,7 @@ namespace kda_peer
         float original, float factor, float pivot_value,
         int row, int column, int pivot)
     {
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
         const float accumulated = fmaf(factor, pivot_value, original);
         float result;
         asm volatile(
@@ -183,7 +183,7 @@ namespace kda_peer
     __device__ __forceinline__ void gather_correction_row(
         float value, int row, float (&elements)[8])
     {
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
         const unsigned int source_row_bytes = row * 8 * sizeof(float);
         // 寄存器交换不访问 LDS；无关的 LDS
         // 读可以跨这段移动，显式等待收口全部读。
@@ -214,7 +214,7 @@ namespace kda_peer
     __device__ __forceinline__ void load_bc_column(
         const at::BFloat16 *matrix, int column, float (&values)[8])
     {
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
         const unsigned int address = static_cast<unsigned int>(
             reinterpret_cast<unsigned long long>(matrix + column));
         unsigned int bits[8];

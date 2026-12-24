@@ -66,14 +66,9 @@ namespace flash_kda_k2_fragments
     __device__ __forceinline__ vec4_fp32 opus_mmac_bf16(
         const vec4_bf16 &a_raw, const vec4_bf16 &b_raw, const vec4_fp32 &c)
     {
-        opus::bf16x4_t a{};
-        opus::bf16x4_t b{};
-#pragma unroll
-        for (int i = 0; i < 4; ++i)
-        {
-            a[i] = a_raw[i];
-            b[i] = b_raw[i];
-        }
+        // Preserve the packed BF16 bits when passing fragments to Opus.
+        const auto a = __builtin_bit_cast(opus::bf16x4_t, a_raw);
+        const auto b = __builtin_bit_cast(opus::bf16x4_t, b_raw);
         auto mma = opus::make_tiled_mma<opus::bf16_t, opus::bf16_t, opus::fp32_t>(
             opus::seq<1, 1, 1>{}, opus::seq<1, 1, 1>{}, opus::seq<16, 16, 16>{},
             opus::mmac_adaptor_hcu{});

@@ -4,7 +4,7 @@
 
 边界（重要）：
 
-* 本文件只做"这台机器上有没有 gfx936 设备"这类通用适用性判断，**不获取也不探测设备锁**、
+* 本文件只做"这台机器上有没有 gfx936 或 gfx938 设备"这类通用适用性判断，**不获取也不探测设备锁**、
   不跑负载预检、不依赖设备 UUID 或任何本机绝对路径；``pytest`` 直接运行即可。
 * 共享机器上的资源协调（排队、互斥、负载确认）由启动测试的调用者或外部调度器负责，
   不属于测试代码的职责。
@@ -19,7 +19,7 @@ import torch
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "contract: 普通公共契约用例（多数仍需要设备）")
-    config.addinivalue_line("markers", "gpu: 需要 gfx936 设备的数值/内部用例")
+    config.addinivalue_line("markers", "gpu: 需要 gfx936 或 gfx938 设备的数值/内部用例")
     config.addinivalue_line("markers", "internal: 内部安全回归（同样需要设备）")
 
 
@@ -32,13 +32,13 @@ def clean_flash_kda_env(monkeypatch):
 
 @pytest.fixture(scope="session")
 def gpu():
-    """目标设备：gfx936。不可用时 skip 并说明原因（不做锁/预检判断）。"""
+    """目标设备：gfx936 或 gfx938。不可用时 skip 并说明原因（不做锁/预检判断）。"""
     if not torch.cuda.is_available():
         pytest.skip("CUDA/HIP 设备不可用")
     props = torch.cuda.get_device_properties(0)
     arch = str(getattr(props, "gcnArchName", "")).lower().split(":", 1)[0]
-    if arch != "gfx936":
-        pytest.skip(f"本用例要求 gfx936，当前设备 {arch or 'unknown'}")
+    if arch not in ("gfx936", "gfx938"):
+        pytest.skip(f"本用例要求 gfx936 或 gfx938，当前设备 {arch or 'unknown'}")
     return torch.device("cuda")
 
 

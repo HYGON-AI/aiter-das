@@ -100,8 +100,9 @@ DirectGeometry direct_geometry(
                 "lower_bound must be in [-5,0]");
     hipDeviceProp_t properties;
     C10_HIP_CHECK(hipGetDeviceProperties(&properties, q.get_device()));
-    TORCH_CHECK(std::string(properties.gcnArchName).rfind("gfx936", 0) == 0,
-                "kda_k1_forward currently requires gfx936");
+    const std::string arch(properties.gcnArchName);
+    TORCH_CHECK(arch.rfind("gfx936", 0) == 0 || arch.rfind("gfx938", 0) == 0,
+                "kda_k1_forward currently requires gfx936 or gfx938");
     geometry.chunks =
         (geometry.tokens + kda_detail::kChunk - 1) / kda_detail::kChunk;
     geometry.tail = geometry.tokens % kda_detail::kChunk != 0;

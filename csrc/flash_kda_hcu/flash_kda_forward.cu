@@ -238,6 +238,7 @@ std::tuple<torch::Tensor, torch::Tensor> kda_forward(
     // 两种布局的 state 形状分帧不同：KV 是 [N,H,K,V]，VK 是 [N,H,V,K]。
     const int64_t state_dim_outer = state_v_first ? kValueDim : kKeyDim;
     const int64_t state_dim_inner = state_v_first ? kKeyDim : kValueDim;
+    const auto &arch = arch_name(q.get_device());
     const bool supported =
         feature_ok &&
         q.scalar_type() == at::kBFloat16 && k.scalar_type() == at::kBFloat16 &&
@@ -246,7 +247,7 @@ std::tuple<torch::Tensor, torch::Tensor> kda_forward(
         K == kKeyDim && HV == H &&
         v_in.size(3) == kValueDim &&
         (!chunk_size_opt.has_value() || chunk_size_opt.value() == 32) &&
-        arch_name(q.get_device()).rfind("gfx936", 0) == 0;
+        (arch.rfind("gfx936", 0) == 0 || arch.rfind("gfx938", 0) == 0);
     if (!supported)
     {
         if (allow_fallback)

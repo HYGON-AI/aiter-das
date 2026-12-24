@@ -102,7 +102,7 @@ namespace kda_detail
     __device__ __forceinline__ Vec4F32 mmac_bf16(
         const Vec4Bf16 &a, const Vec4Bf16 &b, const Vec4F32 &accumulator)
     {
-#if defined(__gfx936__)
+#if defined(__gfx936__) || defined(__gfx938__)
         // `hcu` 是 DTK 对 gfx936 矩阵指令的内建名。
         return __builtin_hcu_mmac_f32_16x16x16_bf16(a, b, accumulator);
 #else
