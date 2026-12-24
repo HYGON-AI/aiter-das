@@ -34,6 +34,10 @@ _FUSED_AR_RMS_QUANT_ALIASES = {
     "per-token": "per_token",
     "per_token": "per_token",
     "per_token_fp8": "per_token",
+    "per_token_int8": "per_token_int8",
+    "int8": "per_token_int8",
+    "per-token-int8": "per_token_int8",
+    "int8_per_token": "per_token_int8",
     "fp8_per_group": "per_group",
     "per-group": "per_group",
     "per_group": "per_group",
@@ -65,7 +69,8 @@ def _normalize_fused_ar_rms_quant_type(quant_type):
             pass
     raise ValueError(
         "unsupported fused AR+RMSNorm quant_type="
-        f"{quant_type!r}; expected per_token, per_group/per_1x128, or mxfp4/per_1x32"
+        f"{quant_type!r}; expected per_token, per_group/per_1x128, or mxfp4/per_1x32. "
+        'Pass "per_token_int8" as a string for INT8; QuantType does not support INT8.'
     )
 
 
@@ -97,7 +102,7 @@ def _is_per_group_quant(quant_type):
 
 
 def _canonical_fused_ar_rms_quant_type(quant_type):
-    """Trace-safe canonical string ("per_token"/"per_group"/"mxfp4").
+    """Trace-safe canonical scheme string.
 
     Reduces the pybind enum via int ``.value`` (never ``enum == enum``, which
     graph-breaks Dynamo) so downstream string guards match under torch.compile.
@@ -113,7 +118,8 @@ def _canonical_fused_ar_rms_quant_type(quant_type):
         return "mxfp4"
     raise ValueError(
         "unsupported fused AR+RMSNorm quant_type="
-        f"{quant_type!r}; expected per_token, per_group/per_1x128, or mxfp4/per_1x32"
+        f"{quant_type!r}; expected per_token, per_group/per_1x128, or mxfp4/per_1x32. "
+        'Pass "per_token_int8" as a string for INT8; QuantType does not support INT8.'
     )
 
 
@@ -157,6 +163,7 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
 
     ``quant_type`` selects the quantization epilogue:
     ``"per_token"`` for existing FP8 per-token quantization,
+    ``"per_token_int8"`` for signed INT8 per-token quantization (string only),
     ``"per_group"`` / ``"per_1x128"`` for FP8 per-group quantization, and
     ``"mxfp4"`` / ``"per_1x32"`` for MXFP4 quantization.
 
@@ -172,8 +179,8 @@ def tensor_model_parallel_fused_allreduce_rmsnorm_quant(
     quant_type = _canonical_fused_ar_rms_quant_type(quant_type)
 
     # Keep the existing per-group entry point available to legacy callers.
-    if quant_type != "per_token" and gemma_norm:
-        raise ValueError("Gemma quantization is supported only for per-token FP8")
+    if quant_type not in ("per_token", "per_token_int8") and gemma_norm:
+        raise ValueError("Gemma quantization is supported only for per-token FP8 or INT8")
     if _is_per_group_quant(quant_type):
         return get_tp_group().fused_allreduce_rmsnorm_quant_per_group(
             input_,

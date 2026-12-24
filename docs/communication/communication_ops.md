@@ -5,6 +5,8 @@ Copyright (c) 2026 Hygon Information Technology Co., Ltd.
 
 # Hygon AITER comm 算子接入与接口说明
 
+本文以 host fallback 表示主机侧选择的回退路径，以 scale 表示量化缩放因子。
+
 本文面向在 vLLM/SGLang 中接入 Hygon AITER 通信算子的开发者，介绍接口用法、HCU 适配约定及验证方式，并提供与 Upstream AITER 的接口对照。普通 `CustomAllreduce` 和顶层并行组主接口保持共同的调用方式；中间通信器及 native 绑定的差异见下表。**本轮普通 CAR 性能优化保持已有接口名和参数不变。**
 
 接口对照基于 Hygon `186df8da` 与 Upstream `06e3bf795e`。AR、AG、RS 分别表示 AllReduce、AllGather、ReduceScatter；TP 表示张量并行 rank 数。HCU 的 PyTorch 设备名仍为 `cuda`。
@@ -244,6 +246,7 @@ q4, r4, s4 = ca.custom_fused_ar_rms_mxfp4_quant(
 | 模式 | quant output | scale | 限制 |
 |---|---|---|---|
 | per-token FP8 | `[M,H]`，HCU E4M3FN | FP32 `[M,1]` | FP32/FP16/BF16 输入；可用 Gemma |
+| per-token INT8 | `torch.int8` `[M,H]` | FP32 `[M,1]` | gfx936/gfx938，支持 Gemma |
 | per-group FP8 | `[M,H]`，HCU E4M3FN | FP32 `[M,H/group_size]` | FP16/BF16；group_size 默认128，须整除 H |
 | MXFP4 | uint8 `[M,H/2]` | uint8 `[M,H/32]`，E8M0 编码 | FP16/BF16；H 为32的倍数；不支持 Gemma |
 
@@ -266,7 +269,11 @@ outputs = tensor_model_parallel_fused_allreduce_rmsnorm_quant(
 )
 ```
 
-`quant_type` 的推荐值为 `per_token`、`per_group`、`mxfp4`；也接受 `QuantType.per_Token/per_1x128/per_1x32`。接入时优先使用共同的统一入口；Hygon 另保留 `tensor_model_parallel_fused_allreduce_rmsnorm_quant_per_group` 便利接口，两边均有 `tensor_model_parallel_fused_allreduce_rmsnorm_mxfp4_quant`。
+`quant_type` 可取 `per_token`、`per_token_int8`、`per_group` 或 `mxfp4`。INT8 仅接受字符串，别名为 `int8`、`per-token-int8` 和 `int8_per_token`。其余三个模式也接受对应的 `QuantType.per_Token/per_1x128/per_1x32`。接入时优先使用共同的统一入口；Hygon 另保留 `tensor_model_parallel_fused_allreduce_rmsnorm_quant_per_group` 便利接口，两边均有 `tensor_model_parallel_fused_allreduce_rmsnorm_mxfp4_quant`。
+
+INT8 按 FP32 norm accumulator（累加器）计算每行 `absmax`，`scale = absmax / 127`，反量化为 `q.float() * scale`。舍入采用 round-to-nearest-even（舍入到最近偶数），随后 clamp 到 `[-127, 127]`。零行返回 `scale = 1.0` 和 `q = 0`。NaN 不计入 `absmax`，编码为 `0`。含 Inf 的行返回 `scale = +Inf`，有符号的 Inf 分别编码为 `127` 和 `-127`，该行的有限值编码为 `0`。这些规则应用于 norm 输出。
+
+gfx936 的组级融合入口拒绝 per-token 和 per-group FP8，错误信息包含 `Fused FP8 quantization is unsupported on gfx936`。低层 CAR 的软件 FP8 接口仍供现有调用及回归验证使用。
 
 三种 native 输出入口分别为 `fused_allreduce_rmsnorm_quant`、`fused_allreduce_rmsnorm_quant_per_group`、`fused_allreduce_rmsnorm_mxfp4_quant`，位于 `aiter.ops.custom_all_reduce`；它们使用 native CAR handle 和预分配输出。普通应用优先使用上面的对象方法或组级封装。
 

@@ -1128,6 +1128,7 @@ class CustomAllreduce:
         out_hidden_dim: int = 0,
         gemma_norm: bool = False,
         emit_bf16: bool = False,
+        quant_dtype: torch.dtype = fp8,
     ):
         valid_dim = self._validate_fused_inputs(inp, res_inp, w, packed=True, quant=post_per_token_quant)
         if not inp.is_contiguous():
@@ -1183,8 +1184,8 @@ class CustomAllreduce:
             return out, res_out
         else:
             if out is None:
-                out = torch.empty(inp.shape, dtype=fp8, device=inp.device)
-            self._validate_fused_output(out, inp.shape, fp8, inp.device, "quant output")
+                out = torch.empty(inp.shape, dtype=quant_dtype, device=inp.device)
+            self._validate_fused_output(out, inp.shape, quant_dtype, inp.device, "quant output")
             if scale_out is None:
                 scale_out = torch.empty(
                     inp.shape[:-1] + (1,), dtype=torch.float32, device=inp.device
@@ -1278,6 +1279,7 @@ class CustomAllreduce:
         use_1stage: bool = False,
         gemma_norm: bool = False,
         emit_bf16: bool = False,
+        quant_dtype: torch.dtype = fp8,
     ):
         # when custom allreduce is disabled, this will be None
         if self.disabled or not self._should_custom_ar(input, min(_LEGACY_AR_MAX_SIZE, self.max_size // 2)):
@@ -1292,11 +1294,12 @@ class CustomAllreduce:
                     registered=self.enable_register_for_capturing,
                     use_1stage=use_1stage,
                     post_per_token_quant=True,
+                    quant_dtype=quant_dtype,
                     gemma_norm=gemma_norm,
                     emit_bf16=emit_bf16,
                 )
             else:
-                dummy_out = torch.zeros(input.shape, dtype=fp8, device=input.device)
+                dummy_out = torch.zeros(input.shape, dtype=quant_dtype, device=input.device)
                 dummy_scale_out = torch.zeros(
                     input.shape[:-1] + (1,), dtype=torch.float32, device=input.device
                 )
@@ -1317,6 +1320,7 @@ class CustomAllreduce:
                 registered=False,
                 use_1stage=use_1stage,
                 post_per_token_quant=True,
+                quant_dtype=quant_dtype,
                 gemma_norm=gemma_norm,
                 emit_bf16=emit_bf16,
             )

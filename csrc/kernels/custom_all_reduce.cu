@@ -240,14 +240,15 @@ static void _fused_allreduce_rmsnorm(fptr_t _fa,
                                      int m, int input_n, int n, int out_n,
                                      bool use_1stage,
                                      bool gemma_norm,
-                                     void* bf16_out = nullptr)
+                                     void* bf16_out = nullptr,
+                                     AiterDtype out_dtype = AITER_DTYPE_fp8)
 {
     hipStream_t stream = aiter::getCurrentHIPStream();
     auto fa = reinterpret_cast<aiter::CustomAllreduce*>(_fa);
-    bool use_fp8_per_token_quant = (scale_out != nullptr);
+    bool use_per_token_quant = (scale_out != nullptr);
 
 #define DISPATCH_AR_FUSION(DTYPE)                                \
-    if(!use_fp8_per_token_quant)                                 \
+    if(!use_per_token_quant)                                 \
     {                                                            \
         fa->dispatchFusedAllReduceRMSNorm<DTYPE>(                \
             stream,                                              \
@@ -271,20 +272,27 @@ static void _fused_allreduce_rmsnorm(fptr_t _fa,
             throw std::runtime_error(                            \
                 "fused allreduce rmsnorm quant requires input width == weight width"); \
         }                                                        \
-        fa->dispatchFusedAllReduceRMSNormQuant<DTYPE, fp8_type>( \
-            stream,                                              \
-            reinterpret_cast<DTYPE*>(inp),                       \
-            reinterpret_cast<DTYPE*>(residual_inp),              \
-            reinterpret_cast<DTYPE*>(residual_out),              \
-            reinterpret_cast<fp8_type*>(out),                    \
-            reinterpret_cast<float*>(scale_out),                 \
-            reinterpret_cast<DTYPE*>(w),                         \
-            eps,                                                 \
-            m,                                                   \
-            n,                                                   \
-            use_1stage,                                          \
-            gemma_norm,                                          \
-            reinterpret_cast<DTYPE*>(bf16_out));                 \
+        auto dispatch_quant = [&](auto* quant_output) {          \
+            using QT = std::remove_pointer_t<decltype(quant_output)>;\
+            fa->dispatchFusedAllReduceRMSNormQuant<DTYPE, QT>(   \
+                stream,                                          \
+                reinterpret_cast<DTYPE*>(inp),                   \
+                reinterpret_cast<DTYPE*>(residual_inp),          \
+                reinterpret_cast<DTYPE*>(residual_out),          \
+                quant_output,                                    \
+                reinterpret_cast<float*>(scale_out),             \
+                reinterpret_cast<DTYPE*>(w),                     \
+                eps,                                             \
+                m,                                               \
+                n,                                               \
+                use_1stage,                                      \
+                gemma_norm,                                      \
+                reinterpret_cast<DTYPE*>(bf16_out));             \
+        };                                                       \
+        if(out_dtype == AITER_DTYPE_i8)                          \
+            dispatch_quant(reinterpret_cast<int8_t*>(out));      \
+        else                                                     \
+            dispatch_quant(reinterpret_cast<fp8_type*>(out));    \
     }
 
     switch(dtype)
@@ -821,8 +829,9 @@ static void validate_fused_norm_tensors(
     if(fp4 && !inp.is_contiguous())
         throw std::invalid_argument("MXFP4 fusion requires contiguous input");
     const auto out_dtype = out.dtype();
+    const bool int8_per_token = quant_kind == 1 && out_dtype == AITER_DTYPE_i8;
     if((fp4 && out_dtype != AITER_DTYPE_u8) ||
-       (!fp4 && out_dtype != AITER_DTYPE_fp8 && out_dtype != AITER_DTYPE_u8) ||
+       (!fp4 && !int8_per_token && out_dtype != AITER_DTYPE_fp8 && out_dtype != AITER_DTYPE_u8) ||
        !matches(out, fp4 ? width / 2 : width, out_dtype, true))
         throw std::invalid_argument("invalid quantized output metadata");
     const auto groups = quant_kind == 1 ? 1 : width / group_size;
@@ -971,7 +980,7 @@ void fused_allreduce_rmsnorm_quant(fptr_t _fa,
                                  (void*)reg_ptr, res_inp.data_ptr(), res_out.data_ptr(),
                                  out.data_ptr(), scale_out.data_ptr(), w.data_ptr(),
                                  dtype, (float)eps, m, input_n, n, n, use_1stage, gemma_norm,
-                                 bf16_out);
+                                 bf16_out, out.dtype());
     }
     else
     {
@@ -979,7 +988,7 @@ void fused_allreduce_rmsnorm_quant(fptr_t _fa,
                                  inp.data_ptr(), res_inp.data_ptr(), res_out.data_ptr(),
                                  out.data_ptr(), scale_out.data_ptr(), w.data_ptr(),
                                  dtype, (float)eps, m, input_n, n, n, use_1stage, gemma_norm,
-                                 bf16_out);
+                                 bf16_out, out.dtype());
     }
 }
 

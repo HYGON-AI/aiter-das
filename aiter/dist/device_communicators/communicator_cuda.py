@@ -263,6 +263,26 @@ class CudaCommunicator(DeviceCommunicatorBase):
             scale = transposed
         return quant, scale
 
+    @staticmethod
+    def _check_fused_fp8_support(input_):
+        if torch.version.hip and input_.is_cuda:
+            arch = getattr(torch.cuda.get_device_properties(input_.device), "gcnArchName", "")
+            if arch.split(":")[0] == "gfx936":
+                raise ValueError(
+                    'Fused FP8 quantization is unsupported on gfx936; use "per_token_int8"'
+                )
+
+    @staticmethod
+    def _quantize_norm_int8(norm):
+        # NaNs do not contribute to the absmax. Infinite values do, and
+        # their signed codes are assigned before converting to int8.
+        values = torch.where(torch.isnan(norm), 0.0, norm)
+        amax = values.abs().amax(-1, keepdim=True)
+        scale = torch.where(amax == 0, 1.0, amax / 127.0)
+        scaled = torch.where(torch.isinf(values), values, values / scale)
+        quant = scaled.round().clamp(-127, 127).to(torch.int8)
+        return quant, scale
+
     def fused_allreduce_rmsnorm_quant(
         self, input_, res_inp_, weight_, eps, prefill_support: bool = False,
         quant_type="per_token", group_size: int = 128, emit_bf16: bool = False,
@@ -270,8 +290,8 @@ class CudaCommunicator(DeviceCommunicatorBase):
     ):
         from ..communication_op import _canonical_fused_ar_rms_quant_type
         kind = _canonical_fused_ar_rms_quant_type(quant_type)
-        if kind != "per_token" and gemma_norm:
-            raise ValueError("Gemma quantization is supported only for per-token FP8")
+        if kind not in ("per_token", "per_token_int8") and gemma_norm:
+            raise ValueError("Gemma quantization is supported only for per-token FP8 or INT8")
         if kind == "per_group":
             return self.fused_allreduce_rmsnorm_quant_per_group(input_, res_inp_, weight_, eps,
                 group_size, prefill_support, emit_bf16, transpose_scale)
@@ -286,6 +306,38 @@ class CudaCommunicator(DeviceCommunicatorBase):
             if result is None:
                 raise ValueError("MXFP4 fusion input is outside communicator capacity")
             return result
+        if kind == "per_token_int8":
+            if (input_.ndim < 2 or input_.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+                    or weight_.ndim != 1 or weight_.numel() == 0
+                    or input_.shape[-1] != weight_.numel() or res_inp_.shape != input_.shape
+                    or weight_.dtype != input_.dtype or res_inp_.dtype != input_.dtype
+                    or weight_.device != input_.device or res_inp_.device != input_.device):
+                raise ValueError("INT8 fusion requires matching input, residual and weight metadata")
+            total_bytes = input_.numel() * input_.element_size()
+            width = weight_.numel()
+            pack = 16 // input_.element_size()
+            ca = self.ca_comm
+            if (ca is not None and not ca.disabled and self.world_size in (2, 4, 8)
+                    and input_.is_contiguous() and res_inp_.is_contiguous() and weight_.is_contiguous()
+                    and width <= 16384 and width % pack == 0 and width // pack <= 1024
+                    and total_bytes < 64 * 1024 * 1024
+                    and ca.should_custom_ar(input_, prefill_support)):
+                result = ca.custom_fused_ar_rms_quant(
+                    input_, res_inp_, weight_, eps, use_1stage=total_bytes <= 128 * 1024,
+                    gemma_norm=gemma_norm, emit_bf16=emit_bf16, quant_dtype=torch.int8,
+                )
+                if result is not None:
+                    return result
+
+            ar_out = self.all_reduce(input_.contiguous(), prefill_support=prefill_support)
+            z = ar_out.float() + res_inp_.float()
+            norm = z * torch.rsqrt(z.square().mean(-1, keepdim=True) + eps)
+            norm = norm * (weight_.float() + (1 if gemma_norm else 0))
+            out, scale = self._quantize_norm_int8(norm)
+            residual = z.to(input_.dtype)
+            return (out, residual, scale, norm.to(input_.dtype)) if emit_bf16 else (out, residual, scale)
+
+        self._check_fused_fp8_support(input_)
         total_bytes = input_.numel() * input_.element_size()
         K = input_.shape[-1]
         one_stage = total_bytes <= 128 * 1024
@@ -309,6 +361,7 @@ class CudaCommunicator(DeviceCommunicatorBase):
         transpose_scale: bool = False,
     ):
         from .custom_all_reduce import _validate_per_group_size
+        self._check_fused_fp8_support(input_)
         K = input_.shape[-1]
         _validate_per_group_size(group_size, input_.element_size(), K)
         if transpose_scale and input_.ndim != 2:

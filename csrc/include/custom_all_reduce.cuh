@@ -1490,6 +1490,25 @@ DINLINE opus::vector_t<opus::fp8_t, pack_size> packQuant(opus::vector_t<T, pack_
     return ret_val;
 }
 
+template <int pack_size>
+DINLINE opus::vector_t<int8_t, pack_size> packQuantInt8(
+    opus::vector_t<opus::fp32_t, pack_size> input, float scale)
+{
+    opus::vector_t<int8_t, pack_size> packed;
+#pragma unroll
+    for(int i = 0; i < pack_size; ++i)
+    {
+        float value = input[i];
+        if(isnan(value))
+            value = 0.f;
+        else if(!isinf(value))
+            value /= scale;
+        const float rounded = nearbyintf(value);
+        packed[i] = static_cast<int8_t>(fminf(fmaxf(rounded, -127.f), 127.f));
+    }
+    return packed;
+}
+
 template <typename T, int pack_size>
 DINLINE opus::vector_t<T, pack_size> packDequant(opus::vector_t<opus::fp8_t, pack_size> inp_pack,
                                                  T scale_functor)
@@ -1599,7 +1618,7 @@ __global__ __forceinline__ void __launch_bounds__(512, 1) allReduceQuantFp8(
 }
 
 // fused allreduce rmsnorm first step
-template <typename T, int ngpus>
+template <typename T, int ngpus, bool SYNC_STAGING = false>
 __global__ void __launch_bounds__(512, 1) reduce_scatter_cross_device_store(
     RankData* _dp,
     RankSignals sg,
@@ -1670,12 +1689,14 @@ __global__ void __launch_bounds__(512, 1) reduce_scatter_cross_device_store(
             *(reinterpret_cast<P*>(&tmp_smem[0]) + lane_id) = add_rslt;
         }
         __syncthreads();
-        if(!active)
-            continue;
-
-        // cross device store
-        P rslt                           = *(reinterpret_cast<P*>(&tmp_smem[0]) + lane_id);
-        tmps[warp_id][rank * part + idx] = rslt;
+        if(active)
+        {
+            // cross device store
+            P rslt = *(reinterpret_cast<P*>(&tmp_smem[0]) + lane_id);
+            tmps[warp_id][rank * part + idx] = rslt;
+        }
+        if constexpr(SYNC_STAGING)
+            __syncthreads();
     }
     // NOTE: must use final_sync=false (RELEASE/ACQUIRE) here. Stage 2
     // (local_device_load_rmsnorm*) on each rank reads `tmps` on the
@@ -2008,17 +2029,20 @@ ar_fusion_epilogue_rms_norm(O& out, A& in, P& weight, float eps, int hidden_dim,
     }
 }
 
-template <typename A, int PACK_SIZE, int WARP_SIZE = 32>
+template <typename A, int PACK_SIZE, int WARP_SIZE = 32, bool IGNORE_NAN = false>
 __device__ __forceinline__ float ar_fusion_epilogue_reduce_abs_max(A& data, int block_size)
 {
     __shared__ float s_val;
     auto fn   = [](float a, float b) { return a > b ? a : b; };
-    float acc = -1.f;
+    float acc = IGNORE_NAN ? 0.f : -1.f;
 #pragma unroll
     for(int i = 0; i < PACK_SIZE; ++i)
     {
         float v = upcast_s(data[i]);
-        acc     = fn(acc, std::abs(v));
+        if constexpr(IGNORE_NAN)
+            acc = fmaxf(acc, std::abs(v));
+        else
+            acc = fn(acc, std::abs(v));
     }
     acc = ar_fusion_epilogue_block_reduce<MaxFunctor, float, WARP_SIZE>(acc, block_size);
     if(threadIdx.x == 0)
@@ -2171,7 +2195,6 @@ __device__ __forceinline__ void ar_fusion_epilogue(A& in,
     }
     else
     {
-        float FP8_UPBOUND = opus::finfo<opus::fp8_t>::max();
         using OP          = opus::vector_t<OutT, PACK_SIZE>;
         OP out_quant;
         A out;
@@ -2189,9 +2212,20 @@ __device__ __forceinline__ void ar_fusion_epilogue(A& in,
                 bf16_pack[i] = downcast_s<T>(out[i]);
             *reinterpret_cast<P*>(bf16_output + idx) = bf16_pack;
         }
-        float amax  = ar_fusion_epilogue_reduce_abs_max<A, PACK_SIZE>(out, block_size);
-        float scale = amax == 0.f ? 1.f : amax / FP8_UPBOUND;
-        out_quant   = packQuant<opus::fp32_t, PACK_SIZE>(out, scale);
+        constexpr bool INT8 = std::is_same_v<OutT, int8_t>;
+        const float amax = ar_fusion_epilogue_reduce_abs_max<A, PACK_SIZE, 32, INT8>(out, block_size);
+        float scale;
+        if constexpr(INT8)
+        {
+            scale = amax == 0.f ? 1.f : amax / 127.f;
+            out_quant = packQuantInt8<PACK_SIZE>(out, scale);
+        }
+        else
+        {
+            const float fp8_bound = opus::finfo<opus::fp8_t>::max();
+            scale = amax == 0.f ? 1.f : amax / fp8_bound;
+            out_quant = packQuant<opus::fp32_t, PACK_SIZE>(out, scale);
+        }
         if(active)
             *reinterpret_cast<OP*>(output + idx) = out_quant;
         if(threadIdx.x == 0)
@@ -3239,6 +3273,8 @@ __global__ void __launch_bounds__(1024, 1)
         __syncthreads();
         vec                            = tmp_smem[lane_id];
         tmps[warp_id][idx / pack_size] = vec;
+        if constexpr(std::is_same_v<OutT, int8_t>)
+            __syncthreads();
     }
 
     int access_id_in_token = threadIdx.x * pack_size;
@@ -3252,14 +3288,14 @@ __global__ void __launch_bounds__(1024, 1)
 #pragma unroll
         for(int v = 0; v < pack_size; ++v)
         {
-            vec[v] = downcast_s<T>(upcast_s(vec[v]) + upcast_s(res[v]));
+            const float sum = upcast_s(vec[v]) + upcast_s(res[v]);
+            vec[v] = downcast_s<T>(sum);
+            if constexpr(std::is_same_v<OutT, int8_t>)
+                acc[v] = sum;
+            else
+                acc[v] = upcast_s(vec[v]);
         }
         *reinterpret_cast<P*>(residual_out + idx) = vec;
-#pragma unroll
-        for(int v = 0; v < pack_size; ++v)
-        {
-            acc[v] = upcast_s(vec[v]);
-        }
         ar_fusion_epilogue<P, A, T, OutT, pack_size, GEMMA_NORM>(
             acc, weight_p, hidden_dim, eps, idx, tidx, block_size, output, scale_out,
             /*active=*/true, bf16_output);
@@ -3456,14 +3492,14 @@ __global__ void __launch_bounds__(1024, 1)
 #pragma unroll
         for(int v = 0; v < pack_size; ++v)
         {
-            vec[v] = downcast_s<T>(upcast_s(vec[v]) + upcast_s(res[v]));
+            const float sum = upcast_s(vec[v]) + upcast_s(res[v]);
+            vec[v] = downcast_s<T>(sum);
+            if constexpr(std::is_same_v<OutT, int8_t>)
+                acc[v] = sum;
+            else
+                acc[v] = upcast_s(vec[v]);
         }
         *reinterpret_cast<P*>(residual_out + idx) = vec;
-#pragma unroll
-        for(int v = 0; v < pack_size; ++v)
-        {
-            acc[v] = upcast_s(vec[v]);
-        }
         ar_fusion_epilogue<P, A, T, OutT, pack_size, GEMMA_NORM>(
             acc, weight_p, hidden_dim, eps, idx, tidx, block_size, output, scale_out,
             /*active=*/true, bf16_output);
@@ -3601,17 +3637,17 @@ void allreduce_fusion_kernel_split_launcher(RankData* _dp,
     switch(NGPUS)
     {
     case 8:
-        reduce_scatter_cross_device_store<T, 8>
+        reduce_scatter_cross_device_store<T, 8, std::is_same_v<OutT, int8_t>>
             <<<grid, block, 0, stream>>>(_dp, sg, self_sg, rank, m, hidden_dim, hidden_dim);
         AITER_CAR_CHECK_LAUNCH();
         break;
     case 4:
-        reduce_scatter_cross_device_store<T, 4>
+        reduce_scatter_cross_device_store<T, 4, std::is_same_v<OutT, int8_t>>
             <<<grid, block, 0, stream>>>(_dp, sg, self_sg, rank, m, hidden_dim, hidden_dim);
         AITER_CAR_CHECK_LAUNCH();
         break;
     case 2:
-        reduce_scatter_cross_device_store<T, 2>
+        reduce_scatter_cross_device_store<T, 2, std::is_same_v<OutT, int8_t>>
             <<<grid, block, 0, stream>>>(_dp, sg, self_sg, rank, m, hidden_dim, hidden_dim);
         AITER_CAR_CHECK_LAUNCH();
         break;
@@ -5213,6 +5249,13 @@ void dispatchFusedAllReduceRMSNormQuant(hipStream_t stream,
     auto pack_size   = 16 / sizeof(T);
     bool n_constrain = (n % pack_size == 0) && (n / pack_size <= 1024);
     use_1stage       = use_1stage && n_constrain;
+
+    if constexpr(std::is_same_v<QT, int8_t>)
+    {
+        // Two-stage and split require full reduction groups and even shards.
+        // The one-stage launcher pads the block for other packed widths.
+        use_1stage = use_1stage || (n_constrain && n / pack_size % 32 != 0);
+    }
 
 #define launch_fused_allreduce_rmsnorm_quant_1stage(template_launcher, gemma_template_launcher) \
     do                                                                                  \
