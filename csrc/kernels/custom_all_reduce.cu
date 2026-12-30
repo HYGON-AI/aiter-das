@@ -165,6 +165,13 @@ void dual_slot_set_poll_limit(fptr_t ptr, int64_t poll_limit)
         static_cast<uint32_t>(poll_limit));
 }
 
+void dual_slot_set_trap_on_timeout(fptr_t ptr, bool trap_on_timeout)
+{
+    if(!ptr)
+        throw std::invalid_argument("invalid custom allreduce pointer");
+    reinterpret_cast<CustomAllreduce*>(ptr)->dual_slot_set_trap_on_timeout(trap_on_timeout);
+}
+
 // ---- Internal dispatch helpers ----
 
 static void _all_reduce(fptr_t _fa, void* inp, void* out,

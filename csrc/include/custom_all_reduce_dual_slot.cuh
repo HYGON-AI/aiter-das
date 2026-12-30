@@ -121,7 +121,8 @@ template <bool SingleIdlePass = false>
 DINLINE bool dual_slot_publish(const DualSlotPeers& peers,
                                int rank,
                                uint32_t gen,
-                               uint32_t poll_limit)
+                               uint32_t poll_limit,
+                               bool trap_on_timeout)
 {
     const unsigned slot = gen & 1u;
     const unsigned epoch_width = static_cast<unsigned>(peers.epoch_width);
@@ -165,6 +166,9 @@ DINLINE bool dual_slot_publish(const DualSlotPeers& peers,
             if(++polls >= poll_limit)
             {
                 __atomic_store_n(&self_sig->fail_flag, 1u, __ATOMIC_RELEASE);
+                __threadfence_system();
+                if(trap_on_timeout)
+                    __builtin_trap();
                 s_timed_out = 1u;
                 timed_out = 1u;
                 break;
@@ -201,7 +205,8 @@ fused_ar_rms_dual_slot_kernel(DualSlotPeers peers,
                               int hidden_dim,
                               float eps,
                               T* __restrict__ bf16_output,
-                              uint32_t poll_limit)
+                              uint32_t poll_limit,
+                              bool trap_on_timeout)
 {
     constexpr int pack_size = 16 / sizeof(T);
     using P = opus::vector_t<T, pack_size>;
@@ -242,7 +247,8 @@ fused_ar_rms_dual_slot_kernel(DualSlotPeers peers,
 
     // Do not issue weight/residual loads before publish: __threadfence_system()
     // waits for all pending global loads (vmcnt(0)) before releasing start.
-    if(!dual_slot_publish<FixedPacks >= kDualSlotMaxBlocks>(peers, rank, gen, poll_limit))
+    if(!dual_slot_publish<FixedPacks >= kDualSlotMaxBlocks>(
+           peers, rank, gen, poll_limit, trap_on_timeout))
         return;
 
     P weight_p{};

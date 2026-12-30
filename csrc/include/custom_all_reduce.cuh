@@ -3870,6 +3870,7 @@ class CustomAllreduce
     int dual_slot_cus_ = 0;
     bool dual_slot_enabled_ = false;
     uint32_t dual_slot_poll_limit_ = kDualSlotDefaultPollLimit;
+    bool dual_slot_trap_on_timeout_ = true;
 
     void configure_dual_slot(void* input_ptr,
                              size_t input_bytes,
@@ -3928,6 +3929,7 @@ class CustomAllreduce
         dual_slot_epoch_width_ = epoch_width;
         dual_slot_cus_ = cus;
         dual_slot_poll_limit_ = kDualSlotDefaultPollLimit;
+        dual_slot_trap_on_timeout_ = true;
         dual_slot_enabled_ = true;
     }
 
@@ -3976,10 +3978,10 @@ class CustomAllreduce
         if(!dual_slot_enabled_)
             return 0u;
         uint32_t flag = 0u;
-        HIP_CALL(hipMemcpy(&flag,
-                           &dual_slot_peers_.signal[rank_]->fail_flag,
-                           sizeof(uint32_t),
-                           hipMemcpyDeviceToHost));
+        AITER_CAR_CHECK_HIP(hipMemcpy(&flag,
+                                      &dual_slot_peers_.signal[rank_]->fail_flag,
+                                      sizeof(uint32_t),
+                                      hipMemcpyDeviceToHost));
         return flag;
     }
 
@@ -3988,6 +3990,11 @@ class CustomAllreduce
         if(poll_limit == 0u)
             throw std::invalid_argument("dual-slot poll limit must be positive");
         dual_slot_poll_limit_ = poll_limit;
+    }
+
+    void dual_slot_set_trap_on_timeout(bool trap_on_timeout)
+    {
+        dual_slot_trap_on_timeout_ = trap_on_timeout;
     }
 
     template <typename T, typename OutT>
@@ -4028,7 +4035,7 @@ class CustomAllreduce
 
         void* args[] = {&dual_slot_peers_, &rank_, &input, &residual_inp, &residual_out,
                         &output, &weight, &scale_out, &m, &n, &eps, &bf16_output,
-                        &dual_slot_poll_limit_};
+                        &dual_slot_poll_limit_, &dual_slot_trap_on_timeout_};
         AITER_CAR_CHECK_HIP(hipLaunchKernel(kernel_ptr, dim3(requested_blocks), dim3(block_size),
                                             args, 0, stream));
     }

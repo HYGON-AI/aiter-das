@@ -74,6 +74,15 @@ def _requested_dual_slot_mode() -> str:
     return mode
 
 
+def _requested_dual_slot_timeout_policy() -> str:
+    policy = os.environ.get("AITER_AR_DUAL_SLOT_TIMEOUT_POLICY", "trap").strip().lower()
+    if policy not in ("trap", "flag"):
+        raise ValueError(
+            f"AITER_AR_DUAL_SLOT_TIMEOUT_POLICY must be one of trap|flag, got {policy!r}"
+        )
+    return policy
+
+
 def _requested_dual_slot_epoch_width() -> int:
     value = os.environ.get("AITER_AR_DUAL_SLOT_EPOCH_WIDTH", str(_DUAL_SLOT_MAX_BLOCKS))
     try:
@@ -678,6 +687,7 @@ class CustomAllreduce:
         self.disabled = True
         self._ptr = 0
         self.dual_slot_mode = "off"
+        self.dual_slot_timeout_policy = "trap"
         self.dual_slot_enabled = False
         self.dual_slot_slot_bytes = 0
         self.dual_slot_epoch_width = 0
@@ -829,6 +839,7 @@ class CustomAllreduce:
         # performance gates. Agree before allocating/exporting any extra memory.
         requested_small_ar = os.environ.get("AITER_AR_SMALL_MESSAGE", "off").strip().lower()
         requested_dual_slot = _requested_dual_slot_mode()
+        requested_dual_slot_timeout_policy = _requested_dual_slot_timeout_policy()
         requested_dual_slot_epoch_width = _requested_dual_slot_epoch_width()
         dual_slot_grid_cfg, dual_slot_grid_digest = load_dual_slot_grid_config()
         props = torch.cuda.get_device_properties(self.device) if torch.version.hip else None
@@ -862,6 +873,7 @@ class CustomAllreduce:
                 dual_slot_capable,
                 arch,
                 cu_count,
+                requested_dual_slot_timeout_policy,
             ),
             group=self.group,
         )
@@ -877,6 +889,10 @@ class CustomAllreduce:
                 raise ValueError("AITER_AR_DUAL_SLOT_EPOCH_WIDTH must agree across ranks")
             if any(c[6] != small_configs[0][6] for c in small_configs):
                 raise ValueError("Dual-slot grid configuration must agree across ranks")
+            if any(c[10] != small_configs[0][10] for c in small_configs):
+                raise ValueError(
+                    "AITER_AR_DUAL_SLOT_TIMEOUT_POLICY must agree across ranks"
+                )
         small_modes = {"off": 0, "ll": 1, "ll128": 2, "auto": 3}
         if requested_small_ar not in small_modes:
             raise ValueError("AITER_AR_SMALL_MESSAGE must be off, ll, ll128, or auto")
@@ -1025,12 +1041,16 @@ class CustomAllreduce:
                     meta_bytes,
                     requested_dual_slot_epoch_width,
                 )
+                ops.dual_slot_set_trap_on_timeout(
+                    self._ptr, requested_dual_slot_timeout_policy == "trap"
+                )
             except Exception as e:
                 init_error = e
             if not self._sync_init_stage("dual-slot staging configuration", init_error):
                 return
             self.dual_slot_enabled = True
             self.dual_slot_mode = requested_dual_slot
+            self.dual_slot_timeout_policy = requested_dual_slot_timeout_policy
             self.dual_slot_slot_bytes = dual_slot_slot_bytes(max_size)
             self.dual_slot_epoch_width = requested_dual_slot_epoch_width
             self.dual_slot_arch = arch
@@ -2327,9 +2347,13 @@ class CustomAllreduce:
         is invalid, just as using a disposed native handle is invalid.
         """
         if getattr(self, "_ptr", 0):
+            if not hasattr(self, "device"):
+                self._ptr = 0
+                self.disabled = True
+                return
             try:
                 torch.cuda.synchronize(self.device)
-            except (AttributeError, TypeError, RuntimeError) as exc:
+            except RuntimeError as exc:
                 if not _from_del and not sys.is_finalizing():
                     logger.warning(
                         "Failed to synchronize device before closing custom allreduce: %s",

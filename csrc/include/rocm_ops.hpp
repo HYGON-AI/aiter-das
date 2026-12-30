@@ -748,6 +748,7 @@ namespace py = pybind11;
     m.def("dual_slot_grid_limit", &aiter::dual_slot_grid_limit); \
     m.def("dual_slot_check_failure", &aiter::dual_slot_check_failure); \
     m.def("dual_slot_set_poll_limit", &aiter::dual_slot_set_poll_limit); \
+    m.def("dual_slot_set_trap_on_timeout", &aiter::dual_slot_set_trap_on_timeout); \
     m.def("reduce_scatter_8bit", &aiter::reduce_scatter_8bit, \
           py::arg("_fa"), py::arg("inp"), py::arg("out"), \
           py::arg("m"), py::arg("n"), py::arg("k"), py::arg("split_dim"), \

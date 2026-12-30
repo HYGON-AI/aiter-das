@@ -301,6 +301,20 @@ def test_precapture_invariants_and_failure_flag():
         assert ca_close._ptr == 0 and ca_close.disabled is True
 
 
+    # 10. Timeout policy env parsing validation.
+    with patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("AITER_AR_DUAL_SLOT_TIMEOUT_POLICY", None)
+        assert car._requested_dual_slot_timeout_policy() == "trap"
+    with patch.dict(os.environ, {"AITER_AR_DUAL_SLOT_TIMEOUT_POLICY": "flag"}):
+        assert car._requested_dual_slot_timeout_policy() == "flag"
+    with patch.dict(os.environ, {"AITER_AR_DUAL_SLOT_TIMEOUT_POLICY": "invalid"}):
+        _expect_error(
+            car._requested_dual_slot_timeout_policy,
+            ValueError,
+            "AITER_AR_DUAL_SLOT_TIMEOUT_POLICY",
+        )
+
+
 def run_unit_suite():
     test_grid_config_and_occupancy_cap()
     test_staging_budget_accounting()
@@ -494,10 +508,13 @@ def run_gpu_suite():
         finally:
             ca.close()
 
-        # Bounded timeout + host-readable failure flag check (rank 0 launches alone with small poll_limit).
+        # Non-fatal timeout policy ("flag"): bounded timeout sets fail_flag, blocks reuse
+        # locally, and propagates failure collectively across ranks before capture.
+        prev_policy = os.environ.get("AITER_AR_DUAL_SLOT_TIMEOUT_POLICY")
+        os.environ["AITER_AR_DUAL_SLOT_TIMEOUT_POLICY"] = "flag"
         ca_to = car.CustomAllreduce(dist.group.WORLD, device, max_size=8 * 1024 * 1024)
         try:
-            assert ca_to.dual_slot_enabled
+            assert ca_to.dual_slot_enabled and ca_to.dual_slot_timeout_policy == "flag"
             if rank == 0:
                 car.ops.dual_slot_set_poll_limit(ca_to._ptr, 1024)
                 xt = torch.ones((2, 512), dtype=torch.bfloat16, device=device)
@@ -506,9 +523,30 @@ def run_gpu_suite():
                 ca_to.fused_ar_rms(xt, rt, w=wt, eps=1e-6, gemma_norm=True)
                 torch.cuda.synchronize(device)
                 _expect_error(ca_to.check_dual_slot_status, RuntimeError, "timed out")
+                _expect_error(
+                    lambda: ca_to.fused_ar_rms(xt, rt, w=wt, eps=1e-6, gemma_norm=True),
+                    RuntimeError,
+                    "previously timed out",
+                )
+                _expect_error(
+                    lambda: ca_to.all_reduce(xt),
+                    RuntimeError,
+                    "previously timed out",
+                )
+            dist.barrier()
+            # Both ranks enter capture(): failure on rank 0 must raise uniformly on both ranks.
+            def _enter_capture():
+                with ca_to.capture():
+                    pass
+            _expect_error(_enter_capture, RuntimeError, "timed out on one or more ranks")
+            assert ca_to._dual_slot_failed is True
             dist.barrier()
         finally:
             ca_to.close()
+            if prev_policy is None:
+                os.environ.pop("AITER_AR_DUAL_SLOT_TIMEOUT_POLICY", None)
+            else:
+                os.environ["AITER_AR_DUAL_SLOT_TIMEOUT_POLICY"] = prev_policy
 
         if rank == 0:
             print("PASS dual-slot GPU suite", flush=True)
@@ -516,14 +554,68 @@ def run_gpu_suite():
         dist.destroy_process_group()
 
 
+def run_trap_probe(mode: str):
+    """Isolated probe verifying default trap timeout policy aborts instead of returning silently."""
+    rank = int(os.environ["RANK"])
+    world = int(os.environ["WORLD_SIZE"])
+    local_rank = int(os.environ["LOCAL_RANK"])
+    if world != 2:
+        raise RuntimeError("dual-slot trap probe requires WORLD_SIZE=2")
+    device = torch.device("cuda", local_rank)
+    torch.cuda.set_device(device)
+    dist.init_process_group("gloo", timeout=datetime.timedelta(seconds=60))
+    os.environ["AITER_AR_DUAL_SLOT"] = "auto"
+    os.environ["AITER_AR_DUAL_SLOT_TIMEOUT_POLICY"] = "trap"
+    ca = car.CustomAllreduce(dist.group.WORLD, device, max_size=8 * 1024 * 1024)
+    try:
+        assert ca.dual_slot_enabled and ca.dual_slot_timeout_policy == "trap"
+        car.ops.dual_slot_set_poll_limit(ca._ptr, 1024)
+        xt = torch.ones((4, 5120), dtype=torch.bfloat16, device=device)
+        rt = torch.zeros_like(xt)
+        wt = torch.ones((5120,), dtype=torch.bfloat16, device=device)
+        if mode == "trap-eager":
+            dist.barrier()
+            if rank == 0:
+                ca.fused_ar_rms(xt, rt, w=wt, eps=1e-6, gemma_norm=True)
+                torch.cuda.synchronize(device)
+                raise AssertionError("trap-eager returned normally without surfacing a device fault")
+        elif mode == "trap-graph":
+            with ca.capture():
+                ca.custom_fused_ar_rms(xt, rt, wt, 1e-6, gemma_norm=True)
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph):
+                    out, res_out = ca.custom_fused_ar_rms(xt, rt, wt, 1e-6, gemma_norm=True)
+                    marker = res_out.sum()
+            # One normal replay first to confirm captured graph works cleanly.
+            graph.replay()
+            torch.cuda.synchronize(device)
+            dist.barrier()
+            # Only rank 0 replays -> must trap instead of letting marker complete cleanly.
+            if rank == 0:
+                graph.replay()
+                _ = float(marker.item())
+                torch.cuda.synchronize(device)
+                raise AssertionError("trap-graph returned normally without surfacing a device fault")
+        dist.barrier()
+    finally:
+        ca.close()
+        dist.destroy_process_group()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=("unit", "gpu"), default="unit")
+    parser.add_argument(
+        "--suite",
+        choices=("unit", "gpu", "trap-eager", "trap-graph"),
+        default="unit",
+    )
     args = parser.parse_args()
     if args.suite == "unit":
         run_unit_suite()
-    else:
+    elif args.suite == "gpu":
         run_gpu_suite()
+    else:
+        run_trap_probe(args.suite)
 
 
 if __name__ == "__main__":

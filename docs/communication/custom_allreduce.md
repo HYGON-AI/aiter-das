@@ -92,6 +92,7 @@ y = ca.custom_all_reduce(x, use_new=True, open_fp8_quant=False)
 | `AITER_AR_DUAL_SLOT` | `auto` | `auto` / `on` / `off`；`off` 时退回原有 1-stage / 2-stage 融合路径 |
 | `AITER_AR_DUAL_SLOT_EPOCH_WIDTH` | `128` | 每个 CTA 的 epoch 宽度上限（`1..128`），组内各 rank 必须一致 |
 | `AITER_AR_DUAL_SLOT_GRID_CONFIG` | 空（使用内置 `dual_slot_grid_config.json`） | 外置 JSON grid 配置表路径，按架构、hidden width 与行数查表，并与 `hipOccupancyMaxActiveBlocksPerMultiprocessor * CUs` 取较小值 |
+| `AITER_AR_DUAL_SLOT_TIMEOUT_POLICY` | `trap` | `trap` / `flag`，组内各 rank 必须一致；`trap` 在轮询超时写 `fail_flag` 后触发设备侧 `__builtin_trap()`，阻止异步执行与图重放静默交付未完成输出；`flag` 仅写 `fail_flag` 并提前返回，仅供故障注入与调试，由调用方在 host 同步点显式调用 `check_dual_slot_status()` |
 
 - **内存与共享结构体**：`Signal`、`RankData`、`RankSignals` 布局保持不变；双槽同步信号与 `fail_flag` 追加在 `meta` uncached buffer 末尾的独立 scratch 区域；数据双槽直接切分现有 `input` pool（默认 `128 MiB` 均分为 `2 × 64 MiB`），不新增外部内存池。
 - **与 `use_1stage` 及注册输入的优先级**：在 copy-in 模式下，满足双槽条件（contiguous、无 padding、`width / pack_size <= 1024`、输入字节数不超过单槽容量）的调用优先走双槽路径，高于 `use_1stage=True/False`；若外部输入已直接注册（`registered=True`），则两者互斥，走原有路径。

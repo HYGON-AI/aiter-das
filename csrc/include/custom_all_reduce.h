@@ -42,6 +42,7 @@ int64_t dual_slot_grid_limit(fptr_t ptr,
                              int64_t n_packs);
 int64_t dual_slot_check_failure(fptr_t ptr);
 void dual_slot_set_poll_limit(fptr_t ptr, int64_t poll_limit);
+void dual_slot_set_trap_on_timeout(fptr_t ptr, bool trap_on_timeout);
 
 fptr_t init_custom_ar(int64_t meta_ptr,
                       int64_t rank_data_ptr,

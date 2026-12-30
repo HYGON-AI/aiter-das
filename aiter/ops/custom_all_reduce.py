@@ -57,6 +57,10 @@ def dual_slot_set_poll_limit(ptr: int, poll_limit: int) -> None: ...
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
+def dual_slot_set_trap_on_timeout(ptr: int, trap_on_timeout: bool) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
 def init_custom_ar(
     meta_ptr: int,
     rank_data_ptr: int,
