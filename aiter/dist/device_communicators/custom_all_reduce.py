@@ -1120,15 +1120,17 @@ class CustomAllreduce:
         return False
 
     def _get_dual_slot_grid_limit(
-        self, dtype: torch.dtype, is_int8: bool, gemma_norm: bool, block_size: int
+        self, dtype: torch.dtype, is_int8: bool, gemma_norm: bool, n_packs: int
     ) -> int:
-        key = (dtype, is_int8, gemma_norm, block_size)
+        # Pack count distinguishes a fixed-width kernel from a generic kernel
+        # even when both round up to the same block size.
+        key = (dtype, is_int8, gemma_norm, n_packs)
         cached = self._dual_slot_grid_limit_cache.get(key)
         if cached is not None:
             return cached
         dtype_code = _DUAL_SLOT_DTYPE_CODES[dtype]
         limit = int(
-            ops.dual_slot_grid_limit(self._ptr, dtype_code, is_int8, gemma_norm, block_size)
+            ops.dual_slot_grid_limit(self._ptr, dtype_code, is_int8, gemma_norm, n_packs)
         )
         self._dual_slot_grid_limit_cache[key] = limit
         return limit
@@ -1164,9 +1166,8 @@ class CustomAllreduce:
         hidden_size = cap_shape[-1]
         rows = inp.numel() // hidden_size
         n_packs = hidden_size // (16 // inp.element_size())
-        block_size = ((n_packs + 63) // 64) * 64
         occ_cap = self._get_dual_slot_grid_limit(
-            inp.dtype, quant_dtype == torch.int8, bool(gemma_norm), block_size
+            inp.dtype, quant_dtype == torch.int8, bool(gemma_norm), n_packs
         )
         derived_grid = select_dual_slot_grid(
             self._dual_slot_grid_config,
@@ -1558,9 +1559,8 @@ class CustomAllreduce:
         capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
         if capturing and not self._dual_slot_capture_allowed:
             return None
-        block_size = ((n_packs + 63) // 64) * 64
         occ_cap = self._get_dual_slot_grid_limit(
-            inp.dtype, post_per_token_quant, bool(gemma_norm), block_size
+            inp.dtype, post_per_token_quant, bool(gemma_norm), n_packs
         )
         if occ_cap < 1:
             return None

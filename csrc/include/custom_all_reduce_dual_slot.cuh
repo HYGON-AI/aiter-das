@@ -117,21 +117,36 @@ DINLINE float dual_slot_reduce_partials(const float* partials, int lane, int num
 }
 #endif
 
+template <bool SingleIdlePass = false>
 DINLINE bool dual_slot_publish(const DualSlotPeers& peers,
                                int rank,
                                uint32_t gen,
                                uint32_t poll_limit)
 {
     const unsigned slot = gen & 1u;
-    if(gridDim.x < static_cast<unsigned>(peers.epoch_width))
+    const unsigned epoch_width = static_cast<unsigned>(peers.epoch_width);
+    DualSlotSignal* __restrict__ self_sig = peers.signal[rank];
+    if(gridDim.x < epoch_width)
     {
-        const unsigned stride = gridDim.x * blockDim.x;
-        for(unsigned idle = gridDim.x + blockIdx.x + threadIdx.x * gridDim.x;
-            idle < static_cast<unsigned>(peers.epoch_width);
-            idle += stride)
+        if constexpr(SingleIdlePass)
         {
-            __atomic_store_n(&peers.signal[rank]->generation[idle], gen, __ATOMIC_RELAXED);
-            __atomic_store_n(&peers.signal[rank]->start[idle][slot], gen, __ATOMIC_RELAXED);
+            const unsigned idle = gridDim.x + blockIdx.x + threadIdx.x * gridDim.x;
+            if(idle < epoch_width)
+            {
+                __atomic_store_n(&self_sig->generation[idle], gen, __ATOMIC_RELAXED);
+                __atomic_store_n(&self_sig->start[idle][slot], gen, __ATOMIC_RELAXED);
+            }
+        }
+        else
+        {
+            const unsigned stride = gridDim.x * blockDim.x;
+            for(unsigned idle = gridDim.x + blockIdx.x + threadIdx.x * gridDim.x;
+                idle < epoch_width;
+                idle += stride)
+            {
+                __atomic_store_n(&self_sig->generation[idle], gen, __ATOMIC_RELAXED);
+                __atomic_store_n(&self_sig->start[idle][slot], gen, __ATOMIC_RELAXED);
+            }
         }
     }
     __threadfence_system();
@@ -139,16 +154,19 @@ DINLINE bool dual_slot_publish(const DualSlotPeers& peers,
     __shared__ uint32_t s_timed_out;
     if(threadIdx.x == 0)
     {
-        s_timed_out = 0u;
         const int b = static_cast<int>(blockIdx.x);
+        uint32_t* __restrict__ self_start = &self_sig->start[b][slot];
+        uint32_t timed_out = 0u;
+        s_timed_out = 0u;
         __atomic_store_n(&peers.signal[1 - rank]->start[b][slot], gen, __ATOMIC_RELEASE);
         uint32_t polls = 0u;
-        while(__atomic_load_n(&peers.signal[rank]->start[b][slot], __ATOMIC_ACQUIRE) != gen)
+        while(__atomic_load_n(self_start, __ATOMIC_ACQUIRE) != gen)
         {
             if(++polls >= poll_limit)
             {
-                __atomic_store_n(&peers.signal[rank]->fail_flag, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&self_sig->fail_flag, 1u, __ATOMIC_RELEASE);
                 s_timed_out = 1u;
+                timed_out = 1u;
                 break;
             }
 #if defined(__HIP_DEVICE_COMPILE__) && \
@@ -157,17 +175,20 @@ DINLINE bool dual_slot_publish(const DualSlotPeers& peers,
                 __builtin_amdgcn_s_sleep(1);
 #endif
         }
-        if(!s_timed_out)
+        if(!timed_out)
         {
-            __atomic_store_n(&peers.signal[rank]->generation[b], gen, __ATOMIC_RELAXED);
+            __atomic_store_n(&self_sig->generation[b], gen, __ATOMIC_RELAXED);
         }
     }
     __syncthreads();
     return s_timed_out == 0u;
 }
 
-template <typename T, typename OutT, bool GEMMA_NORM>
-__global__ void __launch_bounds__(1024)
+constexpr int kDualSlotFixedHidden = 5120;
+constexpr int kDualSlotFixedPacks = kDualSlotFixedHidden / 8;
+
+template <typename T, typename OutT, bool GEMMA_NORM, int FixedPacks = 0>
+__global__ void __launch_bounds__(FixedPacks == 0 ? 1024 : FixedPacks)
 fused_ar_rms_dual_slot_kernel(DualSlotPeers peers,
                               int rank,
                               const T* __restrict__ input,
@@ -186,8 +207,10 @@ fused_ar_rms_dual_slot_kernel(DualSlotPeers peers,
     using P = opus::vector_t<T, pack_size>;
     using A = opus::vector_t<opus::fp32_t, pack_size>;
 
-    const int n_packs = hidden_dim / pack_size;
-    const bool active = static_cast<int>(threadIdx.x) < n_packs;
+    static_assert(FixedPacks % kDualSlotWaveSize == 0);
+    const int n_packs = FixedPacks == 0 ? hidden_dim / pack_size : FixedPacks;
+    const int width = FixedPacks == 0 ? hidden_dim : FixedPacks * pack_size;
+    const bool active = FixedPacks != 0 || static_cast<int>(threadIdx.x) < n_packs;
     const int col_offset = static_cast<int>(threadIdx.x) * pack_size;
 
     uint32_t gen =
@@ -201,8 +224,6 @@ fused_ar_rms_dual_slot_kernel(DualSlotPeers peers,
     const P* __restrict__ inp_packs = reinterpret_cast<const P*>(input);
 
     P first_own{};
-    P first_res{};
-    P weight_p{};
     if(active)
     {
         const size_t first_pack_idx =
@@ -217,31 +238,32 @@ fused_ar_rms_dual_slot_kernel(DualSlotPeers peers,
                                     static_cast<size_t>(threadIdx.x);
             local_stage[pack_idx] = inp_packs[pack_idx];
         }
-        // Issue weight and first-row residual loads before publishing so their
-        // memory latency overlaps the cross-device signal handshake.
-        weight_p = *reinterpret_cast<const P*>(weight + col_offset);
-        const size_t first_elem_idx =
-            static_cast<size_t>(blockIdx.x) * static_cast<size_t>(hidden_dim) +
-            static_cast<size_t>(col_offset);
-        first_res = *reinterpret_cast<const P*>(residual_inp + first_elem_idx);
     }
 
-    if(!dual_slot_publish(peers, rank, gen, poll_limit))
+    // Do not issue weight/residual loads before publish: __threadfence_system()
+    // waits for all pending global loads (vmcnt(0)) before releasing start.
+    if(!dual_slot_publish<FixedPacks >= kDualSlotMaxBlocks>(peers, rank, gen, poll_limit))
         return;
+
+    P weight_p{};
+    if(active)
+        weight_p = *reinterpret_cast<const P*>(weight + col_offset);
 
     const int lane = static_cast<int>(threadIdx.x) & (kDualSlotWaveSize - 1);
     const int wid = static_cast<int>(threadIdx.x) / kDualSlotWaveSize;
-    const int num_waves = static_cast<int>(blockDim.x) / kDualSlotWaveSize;
-    const float inv_hidden = 1.0f / static_cast<float>(hidden_dim);
+    constexpr int fixed_waves = FixedPacks / kDualSlotWaveSize;
+    const int num_waves = FixedPacks == 0 ? static_cast<int>(blockDim.x) / kDualSlotWaveSize
+                                        : fixed_waves;
+    const float inv_hidden = 1.0f / static_cast<float>(width);
 
-    __shared__ float s_sums[32];
-    __shared__ float s_maxs[32];
+    __shared__ float s_sums[FixedPacks == 0 ? 32 : fixed_waves];
+    __shared__ float s_maxs[FixedPacks == 0 ? 32 : fixed_waves];
 
     for(int row = static_cast<int>(blockIdx.x); row < m; row += static_cast<int>(gridDim.x))
     {
         const size_t pack_idx = static_cast<size_t>(row) * static_cast<size_t>(n_packs) +
                                 static_cast<size_t>(threadIdx.x);
-        const size_t elem_idx = static_cast<size_t>(row) * static_cast<size_t>(hidden_dim) +
+        const size_t elem_idx = static_cast<size_t>(row) * static_cast<size_t>(width) +
                                 static_cast<size_t>(col_offset);
 
         A acc{};
@@ -254,8 +276,7 @@ fused_ar_rms_dual_slot_kernel(DualSlotPeers peers,
             const bool is_first = (row == static_cast<int>(blockIdx.x));
             const P own = is_first ? first_own : inp_packs[pack_idx];
             const P peer = remote_stage[pack_idx];
-            const P res =
-                is_first ? first_res : *reinterpret_cast<const P*>(residual_inp + elem_idx);
+            const P res = *reinterpret_cast<const P*>(residual_inp + elem_idx);
             // Keep deterministic rank order matching the 1-stage fused path.
             const P& first = (rank == 0) ? own : peer;
             const P& second = (rank == 0) ? peer : own;

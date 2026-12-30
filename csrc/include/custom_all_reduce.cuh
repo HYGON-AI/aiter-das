@@ -3931,19 +3931,44 @@ class CustomAllreduce
         dual_slot_enabled_ = true;
     }
 
-    template <typename T, typename OutT>
-    int dual_slot_grid_limit(bool gemma_norm, int block_size) const
+    static int dual_slot_block_size(int n_packs)
     {
-        if(!dual_slot_enabled_ || block_size <= 0 || block_size > 1024 || (block_size % 32) != 0)
-            return 0;
-        const void* kernel_ptr = gemma_norm
+        return ((n_packs + 63) / 64) * 64;
+    }
+
+    template <typename T, typename OutT>
+    static const void* dual_slot_kernel(bool gemma_norm, int n_packs)
+    {
+        if constexpr(sizeof(T) == 2 && kDualSlotWaveSize == 64)
+        {
+            if(n_packs == kDualSlotFixedPacks)
+                return gemma_norm
+                    ? reinterpret_cast<const void*>(
+                          fused_ar_rms_dual_slot_kernel<T, OutT, true, kDualSlotFixedPacks>)
+                    : reinterpret_cast<const void*>(
+                          fused_ar_rms_dual_slot_kernel<T, OutT, false, kDualSlotFixedPacks>);
+        }
+        return gemma_norm
             ? reinterpret_cast<const void*>(fused_ar_rms_dual_slot_kernel<T, OutT, true>)
             : reinterpret_cast<const void*>(fused_ar_rms_dual_slot_kernel<T, OutT, false>);
+    }
+
+    int dual_slot_grid_limit(const void* kernel_ptr, int block_size) const
+    {
         int resident_blocks = 0;
         if(hipOccupancyMaxActiveBlocksPerMultiprocessor(
                &resident_blocks, kernel_ptr, block_size, 0) != hipSuccess)
             return 0;
         return resident_blocks * dual_slot_cus_;
+    }
+
+    template <typename T, typename OutT>
+    int dual_slot_grid_limit(bool gemma_norm, int n_packs) const
+    {
+        if(!dual_slot_enabled_ || n_packs <= 0 || n_packs > 1024)
+            return 0;
+        return dual_slot_grid_limit(dual_slot_kernel<T, OutT>(gemma_norm, n_packs),
+                                    dual_slot_block_size(n_packs));
     }
 
     uint32_t dual_slot_check_failure() const
@@ -3992,50 +4017,20 @@ class CustomAllreduce
             static_cast<size_t>(m) * static_cast<size_t>(n) * sizeof(T);
         if(total_bytes > dual_slot_slot_bytes_)
             throw std::runtime_error("dual-slot fused norm input exceeds per-slot staging capacity");
-        const int block_size = ((n_packs + 63) / 64) * 64;
-        const int occ_cap = dual_slot_grid_limit<T, OutT>(gemma_norm, block_size);
+        const int block_size = dual_slot_block_size(n_packs);
+        const void* kernel_ptr = dual_slot_kernel<T, OutT>(gemma_norm, n_packs);
+        const int occ_cap = dual_slot_grid_limit(kernel_ptr, block_size);
         const int max_grid = std::min(std::min(dual_slot_epoch_width_, occ_cap), m);
         if(max_grid < 1)
             throw std::runtime_error("dual-slot fused norm has zero resident block capacity");
         if(requested_blocks < 1 || requested_blocks > max_grid)
             throw std::invalid_argument("dual-slot fused norm grid width exceeds valid bound");
 
-        const dim3 grid(requested_blocks);
-        const dim3 block(block_size);
-        if(gemma_norm)
-        {
-            fused_ar_rms_dual_slot_kernel<T, OutT, true><<<grid, block, 0, stream>>>(
-                dual_slot_peers_,
-                rank_,
-                input,
-                residual_inp,
-                residual_out,
-                output,
-                weight,
-                scale_out,
-                m,
-                n,
-                eps,
-                bf16_output,
-                dual_slot_poll_limit_);
-        }
-        else
-        {
-            fused_ar_rms_dual_slot_kernel<T, OutT, false><<<grid, block, 0, stream>>>(
-                dual_slot_peers_,
-                rank_,
-                input,
-                residual_inp,
-                residual_out,
-                output,
-                weight,
-                scale_out,
-                m,
-                n,
-                eps,
-                bf16_output,
-                dual_slot_poll_limit_);
-        }
+        void* args[] = {&dual_slot_peers_, &rank_, &input, &residual_inp, &residual_out,
+                        &output, &weight, &scale_out, &m, &n, &eps, &bf16_output,
+                        &dual_slot_poll_limit_};
+        AITER_CAR_CHECK_HIP(hipLaunchKernel(kernel_ptr, dim3(requested_blocks), dim3(block_size),
+                                            args, 0, stream));
     }
 #ifndef USE_ROCM
     static constexpr int default_ar_block_limit = 20;

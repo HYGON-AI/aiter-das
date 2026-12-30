@@ -128,23 +128,23 @@ int64_t dual_slot_grid_limit(fptr_t ptr,
                              int64_t dtype_code,
                              bool is_int8,
                              bool gemma_norm,
-                             int64_t block_size)
+                             int64_t n_packs)
 {
-    if(!ptr || block_size <= 0 || block_size > 1024)
+    if(!ptr || n_packs <= 0 || n_packs > 1024)
         return 0;
     auto* fa = reinterpret_cast<CustomAllreduce*>(ptr);
-    const int bs = static_cast<int>(block_size);
+    const int packs = static_cast<int>(n_packs);
     switch(dtype_code)
     {
     case 0:
-        return is_int8 ? fa->dual_slot_grid_limit<opus::fp16_t, int8_t>(gemma_norm, bs)
-                       : fa->dual_slot_grid_limit<opus::fp16_t, opus::fp16_t>(gemma_norm, bs);
+        return is_int8 ? fa->dual_slot_grid_limit<opus::fp16_t, int8_t>(gemma_norm, packs)
+                       : fa->dual_slot_grid_limit<opus::fp16_t, opus::fp16_t>(gemma_norm, packs);
     case 1:
-        return is_int8 ? fa->dual_slot_grid_limit<opus::bf16_t, int8_t>(gemma_norm, bs)
-                       : fa->dual_slot_grid_limit<opus::bf16_t, opus::bf16_t>(gemma_norm, bs);
+        return is_int8 ? fa->dual_slot_grid_limit<opus::bf16_t, int8_t>(gemma_norm, packs)
+                       : fa->dual_slot_grid_limit<opus::bf16_t, opus::bf16_t>(gemma_norm, packs);
     case 2:
-        return is_int8 ? fa->dual_slot_grid_limit<opus::fp32_t, int8_t>(gemma_norm, bs)
-                       : fa->dual_slot_grid_limit<opus::fp32_t, opus::fp32_t>(gemma_norm, bs);
+        return is_int8 ? fa->dual_slot_grid_limit<opus::fp32_t, int8_t>(gemma_norm, packs)
+                       : fa->dual_slot_grid_limit<opus::fp32_t, opus::fp32_t>(gemma_norm, packs);
     default:
         throw std::invalid_argument("unsupported dual-slot dtype_code");
     }

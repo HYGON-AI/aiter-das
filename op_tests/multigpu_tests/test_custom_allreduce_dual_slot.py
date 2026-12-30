@@ -276,7 +276,8 @@ def run_gpu_suite():
             assert ca.dual_slot_slot_bytes == 64 * 1024 * 1024
             assert car.ops.dual_slot_check_failure(ca._ptr) == 0
 
-            widths = (4096, 5120, 7168, 8192)
+            # 5056 and 5120 both launch 640 threads, but only 5120 is specialized.
+            widths = (4096, 5056, 5120, 7168, 8192)
             rows_list = (1, 3, 64, 65, 96, 97, 128, 129, 160, 161, 256, 257, 272, 512)
             for dtype in (torch.bfloat16, torch.float16):
                 for width in widths:
@@ -314,6 +315,28 @@ def run_gpu_suite():
                             deq = q.float() * scale
                             max_step = ((deq - ref_norm).abs() / scale.clamp_min(1e-12)).max().item()
                             assert max_step <= 2.5, f"INT8 step diff {max_step} at {(rows, width, dtype, gemma)}"
+
+            # NaN weights do not necessarily make amax nonfinite. Keep a finite
+            # row maximum, with clean elements in both the same and another pack.
+            x_special = torch.zeros((2, 5120), dtype=torch.bfloat16, device=device)
+            r_special = torch.ones_like(x_special)
+            r_special[1].zero_()
+            w_special = torch.full_like(x_special[0], -1)
+            w_special[0] = float('nan')
+            w_special[1] = -2
+            w_special[8] = 0
+            q, residual_out, scales, mirror = ca.fused_ar_rms(
+                x_special, r_special, w=w_special, eps=1e-6, gemma_norm=True,
+                post_per_token_quant=True, quant_dtype=torch.int8, emit_bf16=True,
+            )
+            assert ca.last_fused_path == "dual_slot"
+            expected = torch.zeros_like(q)
+            expected[0, 1] = -127
+            expected[0, 8] = 127
+            assert torch.equal(q, expected)
+            assert torch.equal(residual_out, r_special)
+            assert torch.isnan(mirror[:, 0]).all().item()
+            assert 0 < scales[0, 0].item() < 1 and scales[1, 0].item() == 1
 
             # Repeated HIP graph replay with changing inputs and same-address reuse.
             for quant in (False, True):

@@ -44,7 +44,7 @@ def dual_slot_grid_limit(
     dtype_code: int,
     is_int8: bool,
     gemma_norm: bool,
-    block_size: int,
+    n_packs: int,
 ) -> int: ...
 
 
