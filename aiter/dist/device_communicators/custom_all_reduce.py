@@ -1074,22 +1074,42 @@ class CustomAllreduce:
         logger.warning("%s. Falling back to the next communicator.", message)
         return False
 
-    def check_dual_slot_status(self) -> None:
-        """Check the host-readable dual-slot timeout flag at a host sync point."""
-        if not self.dual_slot_enabled or not getattr(self, "_ptr", 0):
-            return
+    def _raise_if_dual_slot_failed(self) -> None:
+        if getattr(self, "_dual_slot_failed", False):
+            raise RuntimeError(
+                "Dual-slot fused allreduce previously timed out; communicator is no longer "
+                "usable. Discard pending outputs and recreate the communication group."
+            )
+
+    def _poll_dual_slot_failure(self) -> int:
+        if not getattr(self, "dual_slot_enabled", False) or not getattr(self, "_ptr", 0):
+            return 0
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
-            return
+            return 0
         flag = int(ops.dual_slot_check_failure(self._ptr))
         if flag != 0:
             self._dual_slot_failed = True
+        return flag
+
+    def check_dual_slot_status(self) -> None:
+        """Check the host-readable dual-slot timeout flag at a host sync point."""
+        self._raise_if_dual_slot_failed()
+        flag = self._poll_dual_slot_failure()
+        if flag != 0:
             raise RuntimeError(
-                f"Dual-slot fused allreduce timed out waiting for peer rank (fail_flag={flag})"
+                f"Dual-slot fused allreduce timed out waiting for peer rank (fail_flag={flag}); "
+                "discard pending outputs and recreate the communication group."
             )
 
     def _check_dual_slot_capture_invariants(self) -> bool:
         """Validate collective dual-slot invariants before entering graph capture."""
-        self.check_dual_slot_status()
+        local_failed = bool(getattr(self, "_dual_slot_failed", False))
+        if not local_failed:
+            try:
+                local_failed = self._poll_dual_slot_failure() != 0
+            except RuntimeError:
+                self._dual_slot_failed = True
+                local_failed = True
         local_state = (
             bool(self.dual_slot_enabled),
             int(self.dual_slot_epoch_width),
@@ -1097,9 +1117,16 @@ class CustomAllreduce:
             int(self._dual_slot_call_seq),
             str(self.dual_slot_arch),
             int(self.dual_slot_cu_count),
+            bool(local_failed),
         )
         states = [None for _ in range(self.world_size)]
         dist.all_gather_object(states, local_state, group=self.group)
+        if any(len(s) > 6 and s[6] for s in states):
+            self._dual_slot_failed = True
+            raise RuntimeError(
+                "Dual-slot fused allreduce timed out on one or more ranks; "
+                "discard pending outputs and recreate the communication group."
+            )
         first = states[0]
         if any(not s[0] for s in states):
             self._dual_slot_last_refusal_reason = "dual_slot_disabled_on_peer"
@@ -1144,6 +1171,7 @@ class CustomAllreduce:
         call_index: int = 0,
     ) -> None:
         """Verify replay input shape and grid width match the captured dual-slot call."""
+        self._raise_if_dual_slot_failed()
         if not 0 <= call_index < len(self._dual_slot_captured_specs):
             raise ValueError(
                 f"no captured dual-slot call recorded at index {call_index}"
@@ -1296,6 +1324,7 @@ class CustomAllreduce:
         IPC-registered. Otherwise, inp is first copied into a pre-registered
         buffer.
         """
+        self._raise_if_dual_slot_failed()
         if inp.numel() == 0 or inp.numel() * inp.element_size() % 16:
             raise ValueError("all_reduce requires a positive multiple of 16 input bytes")
         if not is_weak_contiguous(inp):
@@ -1325,6 +1354,7 @@ class CustomAllreduce:
     def custom_all_reduce(
         self, input: torch.Tensor, use_new: bool = True, open_fp8_quant: bool = False
     ) -> Optional[torch.Tensor]:
+        self._raise_if_dual_slot_failed()
         # when custom allreduce is disabled, this will be None
         if self.disabled or not self.should_custom_ar(input):
             return None
@@ -1390,6 +1420,7 @@ class CustomAllreduce:
 
         FP8 uses the tensor's numeric values, without external quantization scales.
         """
+        self._raise_if_dual_slot_failed()
         if not self.should_custom_rs(inp, dim):
             raise ValueError("unsupported reduce_scatter input, dimension or communicator")
         dim %= inp.dim()
@@ -1419,6 +1450,7 @@ class CustomAllreduce:
             ops.reduce_scatter_dim(self._ptr, inp, out, m, n, k, split_dim, reg, reg_bytes)
 
     def custom_reduce_scatter(self, input: torch.Tensor, output: torch.Tensor, dim: int = 0):
+        self._raise_if_dual_slot_failed()
         if not self.should_custom_rs(input, dim):
             return None
         registered = self._IS_CAPTURING and torch.cuda.is_current_stream_capturing() and self.enable_register_for_capturing
@@ -1467,6 +1499,7 @@ class CustomAllreduce:
         return out, native_inp, native_out, dim
 
     def all_gather_reg(self, inp: torch.Tensor, out: torch.Tensor = None, dim: int = 0):
+        self._raise_if_dual_slot_failed()
         if self.transport == "fabric":
             raise ValueError("fabric all_gather requires copy-in mode")
         if ops.ag_rs_requires_copy_in():
@@ -1478,11 +1511,13 @@ class CustomAllreduce:
         return out
 
     def all_gather_unreg(self, inp: torch.Tensor, out: torch.Tensor = None, dim: int = 0):
+        self._raise_if_dual_slot_failed()
         out, native_inp, native_out, dim = self._all_gather_tensors(inp, out, dim)
         ops.all_gather_unreg(self._ptr, native_inp, self._pool["input"].data_ptr, native_out, self._pool["input"].max_size, dim)
         return out
 
     def custom_all_gather(self, inp: torch.Tensor, dim: int = 0) -> Optional[torch.Tensor]:
+        self._raise_if_dual_slot_failed()
         if not self.should_custom_ag(inp, dim):
             return None
         if self._IS_CAPTURING and torch.cuda.is_current_stream_capturing() and self.enable_register_for_capturing:
@@ -1501,6 +1536,7 @@ class CustomAllreduce:
                 and size % 16 == 0 and (self.world_size == 2 or self.fully_connected))
 
     def _validate_fused_inputs(self, inp, residual, weight, *, packed=False, quant=False):
+        self._raise_if_dual_slot_failed()
         if self.disabled or self.world_size not in (2, 4, 8):
             raise ValueError("fused communication requires an enabled 2/4/8-rank communicator")
         if inp.ndim < 2 or inp.numel() == 0:
@@ -1541,6 +1577,7 @@ class CustomAllreduce:
         gemma_norm: bool,
     ) -> Optional[int]:
         """Return CTA grid width when dual-slot staging can serve this call, else None."""
+        self._raise_if_dual_slot_failed()
         if not self.dual_slot_enabled or registered:
             return None
         if not inp.is_contiguous() or inp.shape[-1] != valid_dim or out_dim != valid_dim:
@@ -1596,6 +1633,7 @@ class CustomAllreduce:
         emit_bf16: bool = False,
         quant_dtype: torch.dtype = fp8,
     ):
+        self._raise_if_dual_slot_failed()
         valid_dim = self._validate_fused_inputs(inp, res_inp, w, packed=True, quant=post_per_token_quant)
         if not inp.is_contiguous():
             registered = False
@@ -1764,6 +1802,7 @@ class CustomAllreduce:
         out_hidden_dim: int = 0,
         gemma_norm: bool = False,
     ) -> torch.Tensor | None:
+        self._raise_if_dual_slot_failed()
         # when custom allreduce is disabled, this will be None
         if self.disabled or not self._should_custom_ar(input, min(_LEGACY_AR_MAX_SIZE, self.max_size // 2)):
             return None
@@ -1816,6 +1855,7 @@ class CustomAllreduce:
         emit_bf16: bool = False,
         quant_dtype: torch.dtype = fp8,
     ):
+        self._raise_if_dual_slot_failed()
         # when custom allreduce is disabled, this will be None
         if self.disabled or not self._should_custom_ar(input, min(_LEGACY_AR_MAX_SIZE, self.max_size // 2)):
             return None
@@ -1994,6 +2034,7 @@ class CustomAllreduce:
         eps: float,
         registered: bool = False,
     ):
+        self._raise_if_dual_slot_failed()
         dtype = qkv_in.dtype
         device = qkv_in.device
         hidden_dim_q = q_w.shape[-1]
@@ -2030,6 +2071,7 @@ class CustomAllreduce:
         k_w: torch.Tensor,
         eps: float,
     ) -> [torch.Tensor, torch.Tensor, torch.Tensor]:
+        self._raise_if_dual_slot_failed()
         dtype = qkv_in.dtype
         if self.disabled:
             raise RuntimeError("QK norm allreduce requires an enabled custom communicator")
@@ -2068,6 +2110,7 @@ class CustomAllreduce:
         emit_bf16: bool = False,
         transpose_scale: bool = False,
     ):
+        self._raise_if_dual_slot_failed()
         if self.disabled or not self._should_custom_ar(input, min(_LEGACY_AR_MAX_SIZE, self.max_size // 2)):
             return None
         if self._IS_CAPTURING:
@@ -2130,6 +2173,7 @@ class CustomAllreduce:
         prefill_support: bool = False,
         gemma_norm: bool = False,
     ) -> torch.Tensor | None:
+        self._raise_if_dual_slot_failed()
         # Let the C++ wrapper pack supported last-dim sliced views directly
         # into the registered IPC buffer so eager and graph paths both avoid
         # materializing an intermediate contiguous tensor in Python.
@@ -2233,6 +2277,7 @@ class CustomAllreduce:
         use_1stage: bool = False,
         emit_bf16: bool = False,
     ):
+        self._raise_if_dual_slot_failed()
         if self.disabled or not self._should_custom_ar(input, min(_LEGACY_AR_MAX_SIZE, self.max_size // 2)):
             return None
         if self._IS_CAPTURING:
@@ -2282,7 +2327,14 @@ class CustomAllreduce:
         is invalid, just as using a disposed native handle is invalid.
         """
         if getattr(self, "_ptr", 0):
-            torch.cuda.synchronize(self.device)
+            try:
+                torch.cuda.synchronize(self.device)
+            except (AttributeError, TypeError, RuntimeError) as exc:
+                if not _from_del and not sys.is_finalizing():
+                    logger.warning(
+                        "Failed to synchronize device before closing custom allreduce: %s",
+                        exc,
+                    )
             if (
                 not _from_del
                 and not sys.is_finalizing()
@@ -2298,7 +2350,10 @@ class CustomAllreduce:
                         )
                 except (AttributeError, TypeError, RuntimeError):
                     pass
-            ops.dispose(self._ptr)
+            try:
+                ops.dispose(self._ptr)
+            except (AttributeError, TypeError, RuntimeError):
+                pass
             self._ptr = 0
         pool = getattr(self, "_pool", None)
         if pool is not None:

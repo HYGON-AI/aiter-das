@@ -154,35 +154,35 @@ def test_precapture_invariants_and_failure_flag():
         ca._dual_slot_failed = False
         return ca
 
-    def check_with_peer(ca, peer_state):
+    def check_with_peer(ca, peer_state, local_flag=0):
         def fake_all_gather(out_list, local_obj, group=None):
             out_list[0] = local_obj
             out_list[1] = peer_state
 
         with patch.object(dist, "all_gather_object", side_effect=fake_all_gather), \
-             patch.object(car.ops, "dual_slot_check_failure", return_value=0), \
+             patch.object(car.ops, "dual_slot_check_failure", return_value=local_flag), \
              patch.object(torch.cuda, "is_available", return_value=False):
             return ca._check_dual_slot_capture_invariants()
 
     # Happy path passes all pre-capture invariants.
     ca = make_stub()
-    matching_peer = (True, 128, digest, 5, "gfx936", 80)
+    matching_peer = (True, 128, digest, 5, "gfx936", 80, False)
     assert check_with_peer(ca, matching_peer) is True
     assert ca._dual_slot_last_refusal_reason == ""
 
     # 1. Epoch width mismatch across ranks.
     ca = make_stub()
-    assert check_with_peer(ca, (True, 64, digest, 5, "gfx936", 80)) is False
+    assert check_with_peer(ca, (True, 64, digest, 5, "gfx936", 80, False)) is False
     assert ca._dual_slot_last_refusal_reason == "epoch_width_mismatch"
 
     # 2. Call order sequence mismatch across ranks.
     ca = make_stub()
-    assert check_with_peer(ca, (True, 128, digest, 6, "gfx936", 80)) is False
+    assert check_with_peer(ca, (True, 128, digest, 6, "gfx936", 80, False)) is False
     assert ca._dual_slot_last_refusal_reason == "call_sequence_mismatch"
 
     # 3. Grid bound / config digest mismatch across ranks.
     ca = make_stub()
-    assert check_with_peer(ca, (True, 128, "0" * 64, 5, "gfx936", 80)) is False
+    assert check_with_peer(ca, (True, 128, "0" * 64, 5, "gfx936", 80, False)) is False
     assert ca._dual_slot_last_refusal_reason == "grid_bound_mismatch"
 
     # 4. Replay shape mismatch against captured spec.
@@ -210,12 +210,95 @@ def test_precapture_invariants_and_failure_flag():
     )
     assert ca._dual_slot_last_refusal_reason == "grid_width_exceeded"
 
-    # Host-readable failure flag raises on next host check.
+    # 6. Host-readable failure flag latches permanently and blocks reuse without fallback.
     ca = make_stub()
     with patch.object(car.ops, "dual_slot_check_failure", return_value=1), \
          patch.object(torch.cuda, "is_available", return_value=False):
         _expect_error(ca.check_dual_slot_status, RuntimeError, "timed out")
         assert ca._dual_slot_failed is True
+    # Subsequent status checks continue raising even if mocked flag is 0.
+    with patch.object(car.ops, "dual_slot_check_failure", return_value=0) as check_mock, \
+         patch.object(torch.cuda, "is_available", return_value=False):
+        _expect_error(ca.check_dual_slot_status, RuntimeError, "previously timed out")
+        assert check_mock.call_count == 0
+
+    x = torch.empty((4, 5120), dtype=torch.bfloat16)
+    r = torch.empty_like(x)
+    w = torch.empty((5120,), dtype=torch.bfloat16)
+    ca._dual_slot_captured_specs = [((4, 5120), torch.bfloat16, None, True, 4)]
+    _expect_error(
+        lambda: ca._select_dual_slot_grid_for_call(
+            x, 5120, 5120, registered=False, post_per_token_quant=False,
+            quant_dtype=torch.int8, gemma_norm=True,
+        ),
+        RuntimeError,
+        "previously timed out",
+    )
+    _expect_error(lambda: ca.fused_ar_rms(x, r, w=w, eps=1e-6), RuntimeError, "previously timed out")
+    _expect_error(
+        lambda: ca.custom_fused_ar_rms(x, r, w, 1e-6), RuntimeError, "previously timed out"
+    )
+    _expect_error(
+        lambda: ca.custom_fused_ar_rms_quant(x, r, w, 1e-6, quant_dtype=torch.int8),
+        RuntimeError,
+        "previously timed out",
+    )
+    _expect_error(lambda: ca.all_reduce(x), RuntimeError, "previously timed out")
+    _expect_error(lambda: ca.custom_all_reduce(x), RuntimeError, "previously timed out")
+    _expect_error(
+        lambda: ca.validate_dual_slot_replay(x, gemma_norm=True),
+        RuntimeError,
+        "previously timed out",
+    )
+
+    # 7. Peer-only or local-only timeout propagates collectively before capture.
+    ca_peer_fail = make_stub()
+    _expect_error(
+        lambda: check_with_peer(ca_peer_fail, (True, 128, digest, 5, "gfx936", 80, True), local_flag=0),
+        RuntimeError,
+        "timed out on one or more ranks",
+    )
+    assert ca_peer_fail._dual_slot_failed is True
+
+    ca_local_fail = make_stub()
+    gathered = []
+    def record_all_gather(out_list, local_obj, group=None):
+        gathered.append(local_obj)
+        out_list[0] = local_obj
+        out_list[1] = matching_peer
+    with patch.object(dist, "all_gather_object", side_effect=record_all_gather), \
+         patch.object(car.ops, "dual_slot_check_failure", return_value=1), \
+         patch.object(torch.cuda, "is_available", return_value=False):
+        _expect_error(
+            ca_local_fail._check_dual_slot_capture_invariants,
+            RuntimeError,
+            "timed out on one or more ranks",
+        )
+    assert len(gathered) == 1 and gathered[0][6] is True
+    assert ca_local_fail._dual_slot_failed is True
+
+    # 8. Normal grid selection does not issue a synchronous D2H failure check.
+    ca_ok = make_stub()
+    with patch.object(car.ops, "dual_slot_check_failure") as check_mock, \
+         patch.object(torch.cuda, "is_available", return_value=False):
+        grid = ca_ok._select_dual_slot_grid_for_call(
+            x, 5120, 5120, registered=False, post_per_token_quant=False,
+            quant_dtype=torch.int8, gemma_norm=True,
+        )
+        assert grid == 4
+        assert check_mock.call_count == 0
+
+    # 9. Failed communicator still cleans up on close().
+    ca_close = make_stub()
+    ca_close.device = torch.device("cpu")
+    ca_close._dual_slot_failed = True
+    ca_close._pool = None
+    with patch.object(torch.cuda, "synchronize", side_effect=RuntimeError("device fault")), \
+         patch.object(car.ops, "dual_slot_check_failure", return_value=1), \
+         patch.object(car.ops, "dispose") as dispose_mock:
+        ca_close.close()
+        assert dispose_mock.call_count == 1
+        assert ca_close._ptr == 0 and ca_close.disabled is True
 
 
 def run_unit_suite():

@@ -95,7 +95,7 @@ y = ca.custom_all_reduce(x, use_new=True, open_fp8_quant=False)
 
 - **内存与共享结构体**：`Signal`、`RankData`、`RankSignals` 布局保持不变；双槽同步信号与 `fail_flag` 追加在 `meta` uncached buffer 末尾的独立 scratch 区域；数据双槽直接切分现有 `input` pool（默认 `128 MiB` 均分为 `2 × 64 MiB`），不新增外部内存池。
 - **与 `use_1stage` 及注册输入的优先级**：在 copy-in 模式下，满足双槽条件（contiguous、无 padding、`width / pack_size <= 1024`、输入字节数不超过单槽容量）的调用优先走双槽路径，高于 `use_1stage=True/False`；若外部输入已直接注册（`registered=True`），则两者互斥，走原有路径。
-- **同步不变量与超时标志**：进入 `capture()` 前由 host 校验各 rank 的 `epoch_width`、调用序号与 grid 配置一致，不满足时拒绝双槽 capture 并回退原有融合路径；`validate_dual_slot_replay()` 可核验 replay shape 与 grid 宽度不超过 capture 记录。kernel 内部保留有限等待上限，超时写入 host 可读 `fail_flag`，由 `check_dual_slot_status()` 在下次 host 同步点报错。
+- **同步不变量与超时标志**：进入 `capture()` 前由 host 校验各 rank 的 `epoch_width`、调用序号、grid 配置以及失败状态一致；配置不一致时拒绝双槽 capture 并回退原有融合路径，任一 rank 已记录超时失败时所有 rank 统一报错。`validate_dual_slot_replay()` 可核验 replay shape 与 grid 宽度不超过 capture 记录。一旦记录超时失败，通信器即进入不可恢复的失败状态，后续禁止自动回退到标准路径或继续复用，须废弃待决输出并重建通信组。
 
 共享接口仍有各自容量约束：AllGather完整输出最多B/2（默认64MiB，单rank输入最多64MiB/TP）；QK/RoPE的copy-in QKV及MHC调用方使用的staging也受B限制。它们不保证自动回退。需要原有大容量时可显式传`max_size=1 << 30`，或在构造前设置`AITER_AR_BUFFER_SIZE_MB=1024`。显式`prefill_support=True`的AR检查也从原默认512MiB降为64MiB。
 
