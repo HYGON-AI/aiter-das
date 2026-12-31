@@ -743,6 +743,12 @@ namespace py = pybind11;
     m.def("ag_rs_requires_copy_in", &aiter::ag_rs_requires_copy_in); \
     m.def("small_ar_scratch_size", &aiter::small_ar_scratch_size); \
     m.def("configure_small_ar", &aiter::configure_small_ar); \
+    m.def("dual_slot_scratch_size", &aiter::dual_slot_scratch_size); \
+    m.def("configure_dual_slot", &aiter::configure_dual_slot); \
+    m.def("dual_slot_grid_limit", &aiter::dual_slot_grid_limit); \
+    m.def("dual_slot_check_failure", &aiter::dual_slot_check_failure); \
+    m.def("dual_slot_set_poll_limit", &aiter::dual_slot_set_poll_limit); \
+    m.def("dual_slot_set_trap_on_timeout", &aiter::dual_slot_set_trap_on_timeout); \
     m.def("reduce_scatter_8bit", &aiter::reduce_scatter_8bit, \
           py::arg("_fa"), py::arg("inp"), py::arg("out"), \
           py::arg("m"), py::arg("n"), py::arg("k"), py::arg("split_dim"), \
@@ -804,6 +810,30 @@ namespace py = pybind11;
           py::arg("reg_ptr"),                                                        \
           py::arg("reg_bytes"),                                                      \
           py::arg("use_1stage"),                                                     \
+          py::arg("gemma_norm")   = false,                                           \
+          py::arg("bf16_out_ptr") = static_cast<int64_t>(0));                        \
+    m.def("fused_allreduce_rmsnorm_dual_slot",                                       \
+          &aiter::fused_allreduce_rmsnorm_dual_slot,                                 \
+          py::arg("_fa"),                                                            \
+          py::arg("inp"),                                                            \
+          py::arg("res_inp"),                                                        \
+          py::arg("res_out"),                                                        \
+          py::arg("out"),                                                            \
+          py::arg("w"),                                                              \
+          py::arg("eps"),                                                            \
+          py::arg("grid_blocks"),                                                    \
+          py::arg("gemma_norm") = false);                                            \
+    m.def("fused_allreduce_rmsnorm_quant_dual_slot",                                 \
+          &aiter::fused_allreduce_rmsnorm_quant_dual_slot,                           \
+          py::arg("_fa"),                                                            \
+          py::arg("inp"),                                                            \
+          py::arg("res_inp"),                                                        \
+          py::arg("res_out"),                                                        \
+          py::arg("out"),                                                            \
+          py::arg("scale_out"),                                                      \
+          py::arg("w"),                                                              \
+          py::arg("eps"),                                                            \
+          py::arg("grid_blocks"),                                                    \
           py::arg("gemma_norm")   = false,                                           \
           py::arg("bf16_out_ptr") = static_cast<int64_t>(0));                        \
     m.def("fused_allreduce_rmsnorm_quant_per_group",                                 \

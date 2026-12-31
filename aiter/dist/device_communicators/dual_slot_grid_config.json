@@ -1,0 +1,19 @@
+{
+  "default_grid": 64,
+  "architectures": {
+    "gfx936": {
+      "default_grid": 64,
+      "widths": {
+        "5120": {
+          "default_grid": 64,
+          "windows": [
+            [65, 96, 128],
+            [129, 160, 80],
+            [193, 216, 72],
+            [257, 272, 96]
+          ]
+        }
+      }
+    }
+  }
+}

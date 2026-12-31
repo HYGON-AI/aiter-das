@@ -24,6 +24,43 @@ def configure_small_ar(ptr: int, max_size: int, meta_bytes: int, mode: int) -> N
 
 
 @compile_ops("module_custom_all_reduce", develop=True)
+def dual_slot_scratch_size(world_size: int) -> int: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def configure_dual_slot(
+    ptr: int,
+    input_ptr: int,
+    input_bytes: int,
+    meta_offset: int,
+    meta_bytes: int,
+    epoch_width: int,
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def dual_slot_grid_limit(
+    ptr: int,
+    dtype_code: int,
+    is_int8: bool,
+    gemma_norm: bool,
+    n_packs: int,
+) -> int: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def dual_slot_check_failure(ptr: int) -> int: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def dual_slot_set_poll_limit(ptr: int, poll_limit: int) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def dual_slot_set_trap_on_timeout(ptr: int, trap_on_timeout: bool) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
 def init_custom_ar(
     meta_ptr: int,
     rank_data_ptr: int,
@@ -138,6 +175,36 @@ def fused_allreduce_rmsnorm_quant(
     reg_ptr: int,
     reg_bytes: int,
     use_1stage: bool,
+    gemma_norm: bool = False,
+    bf16_out_ptr: int = 0,
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def fused_allreduce_rmsnorm_dual_slot(
+    _fa: int,
+    inp: torch.Tensor,
+    res_inp: torch.Tensor,
+    res_out: torch.Tensor,
+    out: torch.Tensor,
+    w: torch.Tensor,
+    eps: float,
+    grid_blocks: int,
+    gemma_norm: bool = False,
+) -> None: ...
+
+
+@compile_ops("module_custom_all_reduce", develop=True)
+def fused_allreduce_rmsnorm_quant_dual_slot(
+    _fa: int,
+    inp: torch.Tensor,
+    res_inp: torch.Tensor,
+    res_out: torch.Tensor,
+    out: torch.Tensor,
+    scale_out: torch.Tensor,
+    w: torch.Tensor,
+    eps: float,
+    grid_blocks: int,
     gemma_norm: bool = False,
     bf16_out_ptr: int = 0,
 ) -> None: ...

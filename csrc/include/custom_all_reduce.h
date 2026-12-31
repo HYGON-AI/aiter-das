@@ -28,6 +28,21 @@ namespace aiter {
 bool ag_rs_requires_copy_in();
 int64_t small_ar_scratch_size(int64_t world_size);
 void configure_small_ar(fptr_t ptr, int64_t max_size, int64_t meta_bytes, int64_t mode);
+int64_t dual_slot_scratch_size(int64_t world_size);
+void configure_dual_slot(fptr_t ptr,
+                         int64_t input_ptr,
+                         int64_t input_bytes,
+                         int64_t meta_offset,
+                         int64_t meta_bytes,
+                         int64_t epoch_width);
+int64_t dual_slot_grid_limit(fptr_t ptr,
+                             int64_t dtype_code,
+                             bool is_int8,
+                             bool gemma_norm,
+                             int64_t n_packs);
+int64_t dual_slot_check_failure(fptr_t ptr);
+void dual_slot_set_poll_limit(fptr_t ptr, int64_t poll_limit);
+void dual_slot_set_trap_on_timeout(fptr_t ptr, bool trap_on_timeout);
 
 fptr_t init_custom_ar(int64_t meta_ptr,
                       int64_t rank_data_ptr,
@@ -102,6 +117,26 @@ void fused_allreduce_rmsnorm_quant(fptr_t _fa,
                                    bool use_1stage,
                                    bool gemma_norm    = false,
                                    int64_t bf16_out_ptr = 0);
+void fused_allreduce_rmsnorm_dual_slot(fptr_t _fa,
+                                       const aiter_tensor_t& inp,
+                                       const aiter_tensor_t& res_inp,
+                                       const aiter_tensor_t& res_out,
+                                       const aiter_tensor_t& out,
+                                       const aiter_tensor_t& w,
+                                       double eps,
+                                       int64_t grid_blocks,
+                                       bool gemma_norm = false);
+void fused_allreduce_rmsnorm_quant_dual_slot(fptr_t _fa,
+                                             const aiter_tensor_t& inp,
+                                             const aiter_tensor_t& res_inp,
+                                             const aiter_tensor_t& res_out,
+                                             const aiter_tensor_t& out,
+                                             const aiter_tensor_t& scale_out,
+                                             const aiter_tensor_t& w,
+                                             double eps,
+                                             int64_t grid_blocks,
+                                             bool gemma_norm      = false,
+                                             int64_t bf16_out_ptr = 0);
 void fused_allreduce_rmsnorm_quant_per_group(fptr_t _fa,
                                              const aiter_tensor_t& inp,
                                              const aiter_tensor_t& res_inp,
