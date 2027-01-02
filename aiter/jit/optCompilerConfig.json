@@ -1348,6 +1348,54 @@
         "verbose": "False",
         "blob_gen_cmd": "''"
     },
+    "module_hk_bridge_ce": {
+        "skip_if": "_hk_bridge_skip_reason('module_hk_bridge_ce') is not None",
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/hk_bridge_ce_pybind.cu'"
+        ],
+        "flags_extra_hip": [
+            "'-DKITTENS_HCU'",
+            "f'-DKITTENS_{get_gfx().upper()}'",
+            "'-fno-gpu-flush-denormals-to-zero'"
+        ],
+        "extra_include": [
+            "os.environ['HIP_KITTENS_DAS_DIR']",
+            "os.path.join(os.environ['HIP_KITTENS_DAS_DIR'], 'include')"
+        ],
+        "torch_exclude": true
+    },
+    "module_hk_bridge_mla": {
+        "skip_if": "_hk_bridge_skip_reason('module_hk_bridge_mla') is not None",
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/hk_bridge_mla_pybind.cu'"
+        ],
+        "flags_extra_hip": [
+            "'-DKITTENS_HCU'",
+            "f'-DKITTENS_{get_gfx().upper()}'",
+            "'-fno-gpu-flush-denormals-to-zero'"
+        ],
+        "extra_include": [
+            "os.environ['HIP_KITTENS_DAS_DIR']",
+            "os.path.join(os.environ['HIP_KITTENS_DAS_DIR'], 'include')"
+        ],
+        "torch_exclude": true
+    },
+    "module_hk_bridge_moe": {
+        "skip_if": "_hk_bridge_skip_reason('module_hk_bridge_moe') is not None",
+        "srcs": [
+            "f'{AITER_CSRC_DIR}/pybind/hk_bridge_moe_pybind.cu'"
+        ],
+        "flags_extra_hip": [
+            "'-DKITTENS_HCU'",
+            "f'-DKITTENS_{get_gfx().upper()}'",
+            "'-fno-gpu-flush-denormals-to-zero'"
+        ],
+        "extra_include": [
+            "os.environ['HIP_KITTENS_DAS_DIR']",
+            "os.path.join(os.environ['HIP_KITTENS_DAS_DIR'], 'include')"
+        ],
+        "torch_exclude": true
+    },
     "module_dsv4_swiglu_quant": {
         "srcs": [
             "f'{AITER_CSRC_DIR}/pybind/dsv4_swiglu_quant_pybind.cu'",
