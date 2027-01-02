@@ -656,11 +656,54 @@ def check_numa():
 
 
 __mds = {}
+_HK_ARCHS = ("gfx936", "gfx938")
+_HK_BRIDGE_TARGETS = {
+    "module_hk_bridge_ce": _HK_ARCHS,
+    "module_hk_bridge_mla": _HK_ARCHS,
+    "module_hk_bridge_moe": _HK_ARCHS,
+}
+
+
+def _hk_bridge_skip_reason(md_name: str) -> Optional[str]:
+    # Keep the default path independent of both target discovery and H headers.
+    if os.getenv("AITER_ENABLE_HIPKITTENS") != "1":
+        return "set AITER_ENABLE_HIPKITTENS=1 to enable the HipKittens bridge"
+    arch = get_gfx()
+    targets = _HK_BRIDGE_TARGETS[md_name]
+    if arch not in targets or get_configured_gfx() not in ("native", arch):
+        return f"{md_name} requires a single {' or '.join(targets)} target"
+    root = os.getenv("HIP_KITTENS_DAS_DIR")
+    if not root:
+        return "set HIP_KITTENS_DAS_DIR to the HipKittens-das source root"
+    # H d468a999 bridge/{train,mla,moe}.cuh include native headers on
+    # gfx938 even when the selected launch uses only half precision.
+    if md_name == "module_hk_bridge_mla":
+        family, files = "mla", "kernel work decode matrix stream common workspace"
+        native = "fp8 v40"
+    elif md_name == "module_hk_bridge_moe":
+        family, files, native = "moe", "kernel grouped routing reorder common", "fp8"
+    else:
+        family, files, native = "train", "loss common", "fp8 kernel activation matrix workspace"
+    if arch == "gfx938":
+        files += " " + native
+    headers = ["include/kittens.cuh", "kernels/hcu/bridge/tensor.cuh",
+               f"kernels/hcu/bridge/{family}.cuh"]
+    headers.extend(f"kernels/hcu/{family}/{f}.cuh" for f in files.split())
+    for header in headers:
+        path = os.path.join(root, header)
+        if not os.path.isfile(path):
+            return f"HIP_KITTENS_DAS_DIR is missing {path}"
+    return None
 
 
 @torch_compile_guard()
 def get_module_custom_op(md_name: str) -> None:
     global __mds
+    # compile_ops tries an existing .so before evaluating the build's skip_if.
+    if md_name in _HK_BRIDGE_TARGETS:
+        reason = _hk_bridge_skip_reason(md_name)
+        if reason:
+            raise ModuleNotFoundError(reason)
     if md_name not in __mds:
         if "AITER_JIT_DIR" in os.environ:
             __mds[md_name] = importlib.import_module(md_name)
@@ -669,14 +712,36 @@ def get_module_custom_op(md_name: str) -> None:
 
         if AITER_LOG_MORE:
             logger.info(f"import [{md_name}] under {__mds[md_name].__file__}")
+    if (
+        md_name in _HK_BRIDGE_TARGETS
+        and getattr(__mds[md_name], "build_arch", None) != get_gfx()
+    ):
+        raise RuntimeError(
+            "HipKittens extension target mismatch, use a separate AITER_JIT_DIR"
+        )
     return
 
 
-@functools.lru_cache(maxsize=1024)
-def get_module(md_name):
+def _load_module(md_name):
     check_numa()
     get_module_custom_op(md_name)
     return __mds[md_name]
+
+
+_cached_module = functools.lru_cache(maxsize=1024)(_load_module)
+
+
+def get_module(md_name):
+    # Reuse __mds but recheck opt-in and build_arch on every bridge hit.
+    if md_name in _HK_BRIDGE_TARGETS:
+        return _load_module(md_name)
+    return _cached_module(md_name)
+
+
+get_module.__wrapped__ = _load_module
+get_module.cache_clear = _cached_module.cache_clear
+get_module.cache_info = _cached_module.cache_info
+get_module.cache_parameters = _cached_module.cache_parameters
 
 
 rebuilded_list = ["module_aiter_enum"]
@@ -713,6 +778,39 @@ def _aicc_available() -> bool:
     return os.path.exists("/opt/dtk/bin/aicc")
 
 
+def _hk_bridge_hip_flags(flags, archs, *, use_aicc, code_object_version):
+    if len(archs) != 1 or archs[0] not in _HK_ARCHS or archs[0] != get_gfx():
+        raise ValueError(f"invalid HipKittens build targets: {archs}")
+    required = {
+        "-DKITTENS_HCU",
+        f"-DKITTENS_{archs[0].upper()}",
+        f"--offload-arch={archs[0]}",
+        "-fno-gpu-flush-denormals-to-zero",
+    }
+    target_options = ("-DKITTENS_", "-UKITTENS_", "--offload-arch", "--amdgpu-target")
+    for flag in flags:
+        if flag.startswith(target_options) and flag not in required:
+            raise ValueError(f"conflicting HipKittens target flag: {flag}")
+    # Like post-misched, remove conflicts before sorting and probing flags.
+    flags = [f for f in flags if f != "-fgpu-flush-denormals-to-zero"]
+    extra = []
+    if use_aicc:
+        flags = [f for f in flags if not f.startswith("--gpu-max-threads-per-block=")]
+        extra.append("--gpu-max-threads-per-block=512")
+    else:
+        flags = [f for f in flags if f != "-mllvm -amdgpu-coerce-illegal-types=1"]
+    if get_dtk_version() == (26, 10):
+        if code_object_version not in (None, "5"):
+            raise ValueError("HipKittens on DTK 26.10 requires code-object version 5")
+        flags = [
+            f
+            for f in flags
+            if not f.startswith("-mcode-object-version=") and f != "-fslp-vectorize"
+        ]
+        extra.extend(("-mcode-object-version=5", "-fno-slp-vectorize"))
+    return flags + extra, required.union(extra)
+
+
 def build_module(
     md_name,
     srcs,
@@ -728,6 +826,10 @@ def build_module(
     hipify=False,
     prefer_hipcc=False,
 ):
+    if md_name in _HK_BRIDGE_TARGETS:
+        reason = _hk_bridge_skip_reason(md_name)
+        if reason:
+            raise RuntimeError(reason)
     lock_path = f"{bd_dir}/lock_{md_name}"
     startTS = time.perf_counter()
     target_name = f"{md_name}.so" if not is_standalone else md_name
@@ -905,6 +1007,25 @@ def build_module(
             flags_hip.append("-DGPU_ENABLE_FP8")   # device
             flags_cc.append("-DGPU_ENABLE_FP8")    # host
 
+        if md_name in _HK_BRIDGE_TARGETS:
+            # Pin the same driver for the flag probes and the Ninja invocation.
+            aicc = shutil.which("aicc") or "/opt/dtk/bin/aicc"
+            driver = module_hipcc or executable_path("hipcc")
+            driver_real = os.path.realpath(driver)
+            aicc_real = os.path.realpath(aicc)
+            use_aicc = module_hipcc is None and driver_real == aicc_real
+            logger.info(
+                "[%s] target=%s driver=%s realpath=%s aicc_realpath=%s "
+                "module_hipcc=%s use_aicc=%s",
+                md_name, archs, driver, driver_real, aicc_real, module_hipcc, use_aicc,
+            )
+            flags_hip, hk_required = _hk_bridge_hip_flags(
+                flags_hip,
+                archs,
+                use_aicc=use_aicc,
+                code_object_version=code_object_version,
+            )
+            module_hipcc = driver
         flags_hip = sorted(set(flags_hip))  # remove same flags
         checked_flags_hip = []
         for flag_hip in flags_hip:
@@ -918,6 +1039,17 @@ def build_module(
                     f"{hcu_sanitize_display(flag_hip)}"
                 )
         flags_hip = checked_flags_hip
+        if md_name in _HK_BRIDGE_TARGETS:
+            missing = hk_required.difference(flags_hip)
+            if missing:
+                raise RuntimeError(f"missing required HipKittens flags: {sorted(missing)}")
+            # cpp_extension also forwards the host flags to the HIP driver.
+            device_flags = flags_cc + flags_hip
+            if (
+                "-fgpu-flush-denormals-to-zero" in device_flags
+                or device_flags.count("-fno-gpu-flush-denormals-to-zero") != 1
+            ):
+                raise RuntimeError("HipKittens requires exactly one FTZ disable flag")
         check_and_set_ninja_worker()
 
         def exec_blob(blob_gen_cmd, op_dir, src_dir, sources):
@@ -1100,6 +1232,9 @@ def get_args_of_build(
                 }
                 # traverse opts
                 for ops_name, d_ops in data.items():
+                    # JIT only. Keep H headers and flags out of the combined prebuild.
+                    if ops_name in _HK_BRIDGE_TARGETS:
+                        continue
                     # Cannot contain tune ops
                     if ops_name.endswith("tune"):
                         continue
